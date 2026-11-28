@@ -1,0 +1,198 @@
+#!/bin/bash
+#
+# aws-profile - Fuzzy AWS profile and region switcher
+#
+# Saves the selected profile and region to a state file. A shell prompt hook
+# loads that file and exports AWS_PROFILE and AWS_REGION in every open shell.
+#
+
+set -euo pipefail
+
+state_file="${XDG_CONFIG_HOME:-$HOME/.config}/aws-profile/current"
+
+usage() {
+    cat <<EOF
+Usage: aws-profile [OPTIONS] [SEARCH] [FILTER]
+
+Fuzzy search AWS profiles and save the selection with an optional region.
+
+Arguments:
+  SEARCH    Search term to filter profile names (omit to change only the region)
+  FILTER    Optional second filter term
+
+Options:
+  -r REGION     Region or geo to select, e.g. us-east-2 or eu
+  -h, --help    Show this help message
+
+Environment:
+  AWS_PROFILE_REGIONS  Allowed regions as space-separated "geo:region" entries,
+                       e.g. "us:us-east-2 us:us-west-2 eu:eu-central-1".
+                       When unset, any region passed to -r is accepted.
+
+State file:
+  $state_file
+
+Requirements:
+  - aws (AWS CLI v2)
+  - A shell hook that exports the state file values (see README.md)
+
+Examples:
+  aws-profile prod                 # Switch to profile matching 'prod'
+  aws-profile prod readonly        # Filter by 'prod' then 'readonly'
+  aws-profile prod admin -r eu     # Pick profile, then pick an EU region
+  aws-profile -r ap-southeast-1    # Change only the region
+EOF
+    exit 0
+}
+
+# Numbered menu for multiple matches; prints the chosen entry
+choose() {
+  local kind="$1"
+  shift
+  local options=("$@")
+  local count=${#options[@]}
+  local selection
+
+  if ((count == 1)); then
+    echo "${options[0]}"
+    return
+  fi
+
+  echo "Multiple ${kind}s found:" >&2
+  for i in "${!options[@]}"; do
+    echo "$((i + 1)). ${options[$i]}" >&2
+  done
+
+  while true; do
+    # Runs inside $(...), where set -e does not apply, so exit on EOF explicitly
+    read -r -p "Enter the number of the $kind: " selection || {
+      echo "No $kind selected." >&2
+      exit 1
+    }
+    if [[ "$selection" =~ ^[0-9]+$ ]] && ((selection >= 1 && selection <= count)); then
+      echo "${options[$((selection - 1))]}"
+      return
+    fi
+    echo "Invalid selection. Please enter a number between 1 and $count." >&2
+  done
+}
+
+search_term=""
+second_term=""
+region_query=""
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+  -h|--help)
+    usage
+    ;;
+  -r)
+    if [[ $# -lt 2 ]]; then
+      echo "Option -r requires a region. Use -h for help." >&2
+      exit 1
+    fi
+    region_query="$2"
+    shift 2
+    ;;
+  -*)
+    echo "Invalid option: $1. Use -h for help." >&2
+    exit 1
+    ;;
+  *)
+    if [[ -z "$search_term" ]]; then
+      search_term="$1"
+    elif [[ -z "$second_term" ]]; then
+      second_term="$1"
+    else
+      echo "Too many arguments. Use -h for help." >&2
+      exit 1
+    fi
+    shift
+    ;;
+  esac
+done
+
+# Start from the saved selection so a region-only change keeps the saved profile
+profile="${AWS_PROFILE:-}"
+region="${AWS_REGION:-}"
+if [[ -r "$state_file" ]]; then
+  while IFS= read -r line; do
+    case "$line" in
+      AWS_PROFILE=?*) profile="${line#AWS_PROFILE=}" ;;
+      AWS_REGION=?*) region="${line#AWS_REGION=}" ;;
+    esac
+  done <"$state_file"
+fi
+
+# Profile: skipped only when -r is given alone
+if [[ -n "$search_term" || -z "$region_query" ]]; then
+  if ! command -v aws &>/dev/null; then
+    echo "Error: aws is not installed or not in PATH." >&2
+    exit 1
+  fi
+
+  all_profiles=$(aws configure list-profiles | sort) || {
+    echo "Error: could not list profiles with 'aws configure list-profiles'." >&2
+    exit 1
+  }
+
+  matches=$(grep -- "$search_term" <<<"$all_profiles" || true)
+  if [[ -n "$second_term" ]]; then
+    matches=$(grep -- "$second_term" <<<"$matches" || true)
+  fi
+
+  profile_results=()
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && profile_results+=("$line")
+  done <<<"$matches"
+
+  if ((${#profile_results[@]} == 0)); then
+    filter_note=""
+    [[ -n "$second_term" ]] && filter_note=" and '$second_term'"
+    echo "No profiles found matching '$search_term'$filter_note." >&2
+    exit 1
+  fi
+
+  profile=$(choose profile "${profile_results[@]}")
+fi
+
+# Region: a geo name matches all of its regions, anything else matches by substring
+if [[ -n "$region_query" ]]; then
+  if [[ -z "${AWS_PROFILE_REGIONS:-}" ]]; then
+    # The value goes into the state file, which the prompt hook exports line by line
+    [[ "$region_query" =~ ^[A-Za-z0-9_-]+$ ]] || {
+      echo "Invalid region '$region_query': use letters, digits, '-' and '_' only." >&2
+      exit 1
+    }
+    region="$region_query"
+  else
+    read -r -a region_entries <<<"$AWS_PROFILE_REGIONS"
+    region_results=()
+    for entry in "${region_entries[@]}"; do
+      geo="${entry%%:*}"
+      candidate="${entry#*:}"
+      if [[ "$geo" == "$region_query" || "$candidate" == *"$region_query"* ]]; then
+        region_results+=("$candidate")
+      fi
+    done
+
+    if ((${#region_results[@]} == 0)); then
+      echo "Region '$region_query' is not in AWS_PROFILE_REGIONS: $AWS_PROFILE_REGIONS" >&2
+      exit 1
+    fi
+
+    region=$(choose region "${region_results[@]}")
+  fi
+fi
+
+mkdir -p "$(dirname "$state_file")"
+tmp_file=$(mktemp "${state_file}.XXXXXX")
+if [[ -n "$profile" ]]; then
+  echo "AWS_PROFILE=$profile" >>"$tmp_file"
+fi
+if [[ -n "$region" ]]; then
+  echo "AWS_REGION=$region" >>"$tmp_file"
+fi
+mv "$tmp_file" "$state_file"
+
+echo "Profile: ${profile:-<unset>}  Region: ${region:-<unset>}"
