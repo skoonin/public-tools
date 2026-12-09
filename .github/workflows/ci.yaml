@@ -93,3 +93,7 @@ jobs:
       - name: Run tf-sort smoke test
         timeout-minutes: 2
         run: tests/tf-sort-smoke.sh
+
+      - name: Run brew-safe-update smoke test
+        timeout-minutes: 2
+        run: tests/brew-safe-update-smoke.sh

@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+#
+# brew-safe-update - Upgrade Homebrew packages by major or minor version bump
+#
+# Usage: brew-safe-update [--minor | --major | --all] [-n] [--from-json FILE]
+#   --minor  Upgrade packages without a major bump (default); list held-back majors
+#   --major  Upgrade only packages with a major bump; list held-back minors
+#   --all    Upgrade everything; list the majors first
+#   -n       Dry run: show the plan, change nothing (skips brew update)
+#
+# A major bump is a change in the first numeric segment of the version.
+# Versions without a leading number, and date-style versions whose first segment
+# has 4 or more digits (2026.01.02, 20261022), are treated as non-major.
+#
+set -euo pipefail
+
+usage() {
+    cat <<EOF
+Usage: brew-safe-update [OPTIONS]
+
+Run brew update, then upgrade outdated formulae and casks by version tier.
+A major bump is a change in the leading number of the version. Versions with
+no leading number (v1.0, HEAD-abc) and date-style versions (2026.01.02,
+20261022) are never major. Pinned packages are skipped.
+Afterwards, resets Python with brew-python when PYTHON_VERSION is set.
+
+Options:
+  --minor            Upgrade packages without a major bump (default)
+  --major            Upgrade only packages with a major bump
+  --all              Upgrade everything, listing the majors first
+  -n, --dry-run      Show the plan and change nothing (skips brew update)
+  --from-json FILE   Read 'brew outdated --json=v2' output from FILE (implies -n)
+  -h, --help         Show this help message
+
+Requirements:
+  - brew, jq
+EOF
+    exit 0
+}
+
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+mode="minor"
+dry_run=false
+json_file=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+    -h | --help) usage ;;
+    --minor | --major | --all)
+        mode="${1#--}"
+        shift
+        ;;
+    -n | --dry-run)
+        dry_run=true
+        shift
+        ;;
+    --from-json)
+        [[ $# -ge 2 ]] || die "Option --from-json requires a file. Use -h for help."
+        json_file="$2"
+        dry_run=true
+        shift 2
+        ;;
+    *) die "Invalid option: $1. Use -h for help." ;;
+    esac
+done
+
+command -v jq >/dev/null 2>&1 || die "jq is not installed or not in PATH."
+# --from-json reads a file, so the test can run where brew is not installed
+if [[ -z "$json_file" ]]; then
+    command -v brew >/dev/null 2>&1 || die "brew is not installed or not in PATH."
+fi
+
+if [[ -t 1 ]]; then
+    bold=$'\033[1m' cyan=$'\033[36m' yellow=$'\033[33m' reset=$'\033[0m'
+else
+    bold="" cyan="" yellow="" reset=""
+fi
+
+# One line per unpinned package: tier, name, installed version, new version
+classify_jq='
+def major: (capture("^(?<number>[0-9]{1,3})(?![0-9])")? // {number: null}).number;
+(.formulae + .casks)[]
+| select(.pinned | not)
+| (.installed_versions[0] // "") as $old
+| .current_version as $new
+| [ (if ($old | major) != null and ($new | major) != null and ($old | major) != ($new | major)
+     then "major" else "minor" end),
+    .name, $old, $new ]
+| @tsv'
+
+if [[ -n "$json_file" ]]; then
+    [[ -r "$json_file" ]] || die "Cannot read $json_file"
+    outdated_json=$(<"$json_file")
+else
+    if [[ "$dry_run" == false ]]; then
+        echo "Running brew update..."
+        brew update
+    fi
+    outdated_json=$(HOMEBREW_NO_AUTO_UPDATE=1 brew outdated --json=v2) || die "brew outdated failed."
+fi
+
+packages=$(jq -r "$classify_jq" <<<"$outdated_json") || die "Could not parse the outdated list."
+
+major_rows=$(awk -F'\t' '$1 == "major"' <<<"$packages")
+minor_rows=$(awk -F'\t' '$1 == "minor"' <<<"$packages")
+
+case "$mode" in
+minor)
+    upgrade_rows="$minor_rows"
+    held_rows="$major_rows"
+    held_label="Held back (major)"
+    ;;
+major)
+    upgrade_rows="$major_rows"
+    held_rows="$minor_rows"
+    held_label="Held back (minor)"
+    ;;
+all)
+    upgrade_rows="$packages"
+    held_rows="$major_rows"
+    held_label="Major upgrades included"
+    ;;
+esac
+
+print_table() {
+    local title="$1" rows="$2"
+    [[ -n "$rows" ]] || return 0
+    printf '\n%s%s%s\n' "$bold" "$title" "$reset"
+    awk -F'\t' -v cyan="$cyan" -v reset="$reset" \
+        '{ printf "  %s%-30s%s %s -> %s\n", cyan, $2, reset, $3, $4 }' <<<"$rows"
+}
+
+upgrade_names=()
+while IFS=$'\t' read -r _ name _; do
+    [[ -n "$name" ]] && upgrade_names+=("$name")
+done <<<"$upgrade_rows"
+
+print_table "$held_label" "$held_rows"
+
+if ((${#upgrade_names[@]} > 0)); then
+    printf '\n%sUpgrading (%s):%s %s\n' "$bold" "$mode" "$reset" "${upgrade_names[*]}"
+else
+    echo "Nothing to upgrade ($mode)."
+fi
+
+if [[ "$mode" != "all" && -n "$held_rows" ]]; then
+    printf '\n%sUpgrade one with:%s brew upgrade <name>\n' "$yellow" "$reset"
+fi
+
+if [[ "$dry_run" == true ]]; then
+    echo "Dry run: nothing changed."
+    exit 0
+fi
+
+# An empty list must not reach brew, because a bare 'brew upgrade' upgrades everything
+if ((${#upgrade_names[@]} > 0)); then
+    brew upgrade "${upgrade_names[@]}"
+fi
+
+if [[ -n "${PYTHON_VERSION:-}" ]] && command -v brew-python >/dev/null 2>&1; then
+    echo "Setting python back to $PYTHON_VERSION"
+    brew-python "$PYTHON_VERSION"
+fi
