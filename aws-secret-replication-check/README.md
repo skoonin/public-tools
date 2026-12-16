@@ -28,5 +28,5 @@ Tabular output showing secret name and replication status for each secret in the
 ## Requirements
 
 - AWS CLI configured with appropriate credentials
-- `boto3`, `typer`, `tabulate` Python packages (installed via `make install`)
+- `boto3`, `typer`, `tabulate` Python packages (installed on first run by `pipx run`)
 - IAM permission: `secretsmanager:ListSecrets`

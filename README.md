@@ -43,7 +43,7 @@ A collection of CLI tools I've written for myself that have been useful. Yes, th
 ### Quick Start
 
 ```bash
-make install      # Install Python dependencies
+make install      # Check prerequisites, including pipx
 make link         # Symlink tools to ~/.local/bin
 ```
 
@@ -66,7 +66,9 @@ make link INSTALL_DIR=~/bin
 - `terraform` or `tofu` (OpenTofu) - Required for tfplan-all
 - `jq` - Required for gh-cleanup-runners, gh-pr-rerun
 
-**Python packages** (installed via `make install`):
+**pipx** 1.4.2 or newer is required (`brew install pipx && pipx ensurepath`). Python tools with third-party packages run through `pipx run` and install those packages on first use. To use a venv instead, run `pip install -r requirements.txt` and start a tool with `python3 <tool>`. Python 3.10 or newer is required.
+
+**Python packages**:
 - `typer` - CLI framework
 - `GitPython` - Git operations for git-copy-branch, git-audit
 - `tabulate` - Table formatting
@@ -81,13 +83,13 @@ Run `make check-deps` to verify required CLI tools are installed.
 
 ```bash
 make unlink       # Remove symlinks
-make uninstall    # Remove Python dependencies
+make uninstall    # Remove pre-commit installed by install-dev
 ```
 
 ## Development
 
 ```bash
-make install-dev  # Install dependencies + pre-commit hooks
+make install-dev  # Check prerequisites + install pre-commit hooks
 make lint         # Run all linters
 make clean        # Clean caches and bytecode
 ```

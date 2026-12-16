@@ -70,5 +70,5 @@ asm list
 ## Requirements
 
 - AWS CLI configured with appropriate credentials
-- `boto3` Python package (installed via `make install`)
+- `boto3` Python package (installed on first run by `pipx run`)
 - IAM permissions for `secretsmanager:*` on target secrets

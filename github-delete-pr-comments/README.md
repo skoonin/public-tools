@@ -28,5 +28,5 @@ github-delete-pr-comments https://github.com/my-org/my-repo/pull/42
 ## Requirements
 
 - `~/.git-credentials` with a valid GitHub token
-- `requests` Python package (installed via `make install`)
+- `requests` Python package (installed on first run by `pipx run`)
 - Token requires `repo` scope to delete comments
