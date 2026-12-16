@@ -50,4 +50,4 @@ git-audit -f shas.txt
 ## Requirements
 
 - `gh` (GitHub CLI) authenticated
-- `GitPython` Python package (installed via `make install`)
+- `GitPython` Python package (installed on first run by `pipx run`)

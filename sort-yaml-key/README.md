@@ -34,4 +34,4 @@ sort-yaml-key -f deployments.yaml -k namespace
 
 ## Requirements
 
-- `PyYAML` Python package (installed via `make install`)
+- `PyYAML` Python package (installed on first run by `pipx run`)

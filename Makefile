@@ -2,7 +2,7 @@
 
 .ONESHELL:
 SHELL := /bin/bash
-.SHELLFLAGS := -o pipefail -c
+.SHELLFLAGS := -e -o pipefail -c
 
 .DEFAULT_GOAL := help
 
@@ -29,37 +29,44 @@ help: ## Show this help
 ################################################
 
 .PHONY: install
-install: check-deps ## Install Python dependencies for tools
-	@echo "Installing Python dependencies..."
-	pip install -r requirements.txt
-	@echo ""
-	@echo "Dependencies installed. Run 'make link' to add tools to PATH."
+install: check-deps check-pipx ## Check prerequisites for the tools
+	@echo "Python tools fetch their own dependencies on first run through pipx."
+	@echo "Run 'make link' to add tools to PATH."
 
 .PHONY: install-dev
 install-dev: install ## Install development dependencies (linting, pre-commit)
 	@echo "Installing development dependencies..."
-	pip install pre-commit
+	pipx install pre-commit
 	pre-commit install
 	@echo "Development environment ready."
 
 .PHONY: uninstall
-uninstall: ## Remove Python dependencies
-	pip uninstall -y tabulate requests typer GitPython boto3 PyYAML PyGithub pre-commit 2>/dev/null || true
-	@echo "Python dependencies removed."
+uninstall: ## Remove pre-commit installed by install-dev
+	@pre-commit uninstall 2>/dev/null || true
+	@pipx uninstall pre-commit 2>/dev/null || echo "pre-commit was not installed with pipx"
 
 .PHONY: check-deps
 check-deps: ## Check for required CLI tools
 	@echo "Checking CLI tools..."
-	@missing=""
-	@command -v git >/dev/null 2>&1 || missing="$$missing git"
-	@command -v gh >/dev/null 2>&1 || missing="$$missing gh"
-	@if [ -n "$$missing" ]; then \
+	@missing=""; \
+	command -v git >/dev/null 2>&1 || missing="$$missing git"; \
+	command -v gh >/dev/null 2>&1 || missing="$$missing gh"; \
+	if [ -n "$$missing" ]; then \
 		echo "Missing required tools:$$missing"; \
 		echo "Install with: brew install$$missing"; \
 		exit 1; \
 	fi
 	@command -v aws >/dev/null 2>&1 || echo "Note: aws CLI not found (needed for ec2-search)"
 	@echo "Required tools found."
+
+.PHONY: check-pipx
+check-pipx: ## Check that pipx 1.4.2 or newer is installed
+	@command -v pipx >/dev/null 2>&1 || { echo "pipx not found. Install with: brew install pipx && pipx ensurepath"; exit 1; }
+	@version=$$(pipx --version); \
+	if [ "$$(printf '1.4.2\n%s\n' "$$version" | sort -V | head -n1)" != "1.4.2" ]; then \
+		echo "pipx $$version is too old. Inline script dependencies need 1.4.2 or newer."; \
+		exit 1; \
+	fi
 
 ################################################
 ##@ Tools

@@ -43,5 +43,5 @@ merge-yaml defaults.yaml overrides.yaml --comment "overridden"
 
 ## Requirements
 
-- `PyYAML` Python package (installed via `make install`)
+- `PyYAML` Python package (installed on first run by `pipx run`)
 - `yq` (when using `--comment`)

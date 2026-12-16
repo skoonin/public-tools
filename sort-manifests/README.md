@@ -33,4 +33,4 @@ sort-manifests deploy.yaml service.yaml configmap.yaml
 
 ## Requirements
 
-- `PyYAML` Python package (installed via `make install`)
+- `PyYAML` Python package (installed on first run by `pipx run`)

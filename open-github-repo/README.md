@@ -41,4 +41,4 @@ open-github-repo my-tool -o my-org
 ## Requirements
 
 - `gh` (GitHub CLI) authenticated
-- `PyGithub` Python package (installed via `make install`)
+- `PyGithub` Python package (installed on first run by `pipx run`)

@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [-f | -j JOB]... PR_URL
+
+List the jobs on a pull request's latest commit, or re-run some of them.
+
+Options:
+  -f, --failed     Re-run all failed jobs
+  -j, --job JOB    Re-run a job by name or ID (repeatable)
+  -h, --help       Show this help
+
+With no options, jobs and their status are listed.
+EOF
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+RERUN_FAILED=false
+JOB_SELECTORS=()
+PR_URL=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -f | --failed) RERUN_FAILED=true ;;
+    -j | --job)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      JOB_SELECTORS+=("$2")
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    -*) die "Unknown option: $1" ;;
+    *)
+      [[ -z "$PR_URL" ]] || die "Only one PR URL is allowed"
+      PR_URL="$1"
+      ;;
+  esac
+  shift
+done
+
+[[ -n "$PR_URL" ]] || {
+  usage >&2
+  exit 1
+}
+if [[ "$RERUN_FAILED" == true && ${#JOB_SELECTORS[@]} -gt 0 ]]; then
+  die "--failed and --job are mutually exclusive"
+fi
+
+for tool in gh jq; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
+done
+
+if [[ "$PR_URL" =~ github\.com/([^/]+)/([^/]+)/pull/([0-9]+) ]]; then
+  OWNER_REPO="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+  PR_NUMBER="${BASH_REMATCH[3]}"
+else
+  die "Could not parse owner/repo or PR number from URL: $PR_URL"
+fi
+
+HEAD_SHA=$(gh api "repos/$OWNER_REPO/pulls/$PR_NUMBER" --jq '.head.sha')
+
+# One row per check run: id, run_id ("-" for non-Actions checks), state, name.
+# A placeholder is needed because read collapses empty tab-separated fields.
+# Actions job IDs equal check run IDs, and the run ID is only in details_url.
+# --paginate emits one JSON document per page, so --slurp merges them.
+JOBS_TSV=$(
+  gh api "repos/$OWNER_REPO/commits/$HEAD_SHA/check-runs?per_page=100" --paginate --slurp |
+    jq -r '
+      [.[].check_runs[]]
+      | sort_by(.name)[]
+      | [
+          .id,
+          ((.details_url // "") | capture("/actions/runs/(?<run>[0-9]+)/job/").run // "-"),
+          (if .status == "completed" then .conclusion else .status end),
+          .name
+        ]
+      | @tsv'
+)
+
+[[ -n "$JOBS_TSV" ]] || die "No jobs found for $OWNER_REPO#$PR_NUMBER at ${HEAD_SHA:0:7}"
+
+FAILED_STATES='^(failure|timed_out|cancelled|startup_failure)$'
+
+is_failed() {
+  [[ "$1" =~ $FAILED_STATES ]]
+}
+
+color_state() {
+  local state="$1" code=""
+  if [[ -t 1 ]]; then
+    case "$state" in
+      success) code=32 ;;
+      skipped | neutral) code=90 ;;
+      queued | in_progress | pending | waiting) code=33 ;;
+      *) is_failed "$state" && code=31 ;;
+    esac
+  fi
+  if [[ -n "$code" ]]; then
+    printf '\033[%sm%s\033[0m' "$code" "$state"
+  else
+    printf '%s' "$state"
+  fi
+}
+
+list_jobs() {
+  echo "$OWNER_REPO#$PR_NUMBER @ ${HEAD_SHA:0:7}"
+  echo
+  local job_id run_id state name padding
+  while IFS=$'\t' read -r job_id run_id state name; do
+    printf -v padding '%*s' $((15 - ${#state})) ''
+    printf '%-14s  %s%s  %s\n' "$job_id" "$(color_state "$state")" "$padding" "$name"
+  done <<<"$JOBS_TSV"
+}
+
+FAILURES=0
+
+rerun() {
+  local description="$1" endpoint="$2" output message
+  if output=$(gh api -X POST "$endpoint" 2>&1); then
+    echo "Re-run requested: $description"
+  else
+    # gh prints the JSON error body, then its own "gh: ..." line; keep the JSON message
+    message=$(jq -rR 'fromjson? | .message? // empty' <<<"$output")
+    echo "Failed to re-run $description: ${message:-$output}" >&2
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+if [[ "$RERUN_FAILED" == true ]]; then
+  FAILED_RUN_IDS=$(awk -F'\t' -v failed="$FAILED_STATES" '$2 != "-" && $3 ~ failed {print $2}' <<<"$JOBS_TSV" | sort -u)
+  EXTERNAL_FAILED=$(awk -F'\t' -v failed="$FAILED_STATES" '$2 == "-" && $3 ~ failed {print $4}' <<<"$JOBS_TSV")
+
+  [[ -z "$EXTERNAL_FAILED" ]] || echo "Skipping failed checks that are not GitHub Actions jobs: $(paste -sd, - <<<"$EXTERNAL_FAILED")" >&2
+  [[ -n "$FAILED_RUN_IDS" ]] || {
+    echo "No failed jobs to re-run."
+    exit 0
+  }
+
+  # One request per run re-runs every failed job in it, instead of one request per job.
+  while read -r run_id; do
+    rerun "failed jobs in run $run_id" "repos/$OWNER_REPO/actions/runs/$run_id/rerun-failed-jobs"
+  done <<<"$FAILED_RUN_IDS"
+elif [[ ${#JOB_SELECTORS[@]} -gt 0 ]]; then
+  # Resolve every selector before re-running anything so a typo does not
+  # leave a partial re-run behind.
+  SELECTED_IDS=()
+  for selector in "${JOB_SELECTORS[@]}"; do
+    matches=$(awk -F'\t' -v selector="$selector" '$1 == selector || $4 == selector {print $1 "\t" $2 "\t" $4}' <<<"$JOBS_TSV")
+    [[ -n "$matches" ]] || die "No job matches '$selector' (match is by exact name or ID)"
+    while IFS=$'\t' read -r job_id run_id name; do
+      [[ "$run_id" != "-" ]] || die "'$name' is not a GitHub Actions job and cannot be re-run here"
+      SELECTED_IDS+=("$job_id"$'\t'"$name")
+    done <<<"$matches"
+  done
+
+  while IFS=$'\t' read -r job_id name; do
+    rerun "job '$name' ($job_id)" "repos/$OWNER_REPO/actions/jobs/$job_id/rerun"
+  done < <(printf '%s\n' "${SELECTED_IDS[@]}" | sort -u)
+else
+  list_jobs
+fi
+
+[[ "$FAILURES" -eq 0 ]]
