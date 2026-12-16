@@ -46,6 +46,9 @@ jobs:
         run: make install
 
       - name: Run a pipx tool
+        env:
+          PIPX_HOME: ${{ runner.temp }}/pipx
+          PIPX_BIN_DIR: ${{ runner.temp }}/pipx/bin
         run: sort-yaml-key/sort-yaml-key --help
 
       - name: Verify scripts are executable
