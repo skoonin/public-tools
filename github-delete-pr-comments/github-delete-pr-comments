@@ -7,6 +7,7 @@
 import argparse
 import os
 import re
+import subprocess
 import sys
 from urllib.parse import urlparse
 
@@ -17,11 +18,36 @@ def parse_git_credentials(github_instance):
     creds_path = os.path.expanduser("~/.git-credentials")
     with open(creds_path, "r") as creds_file:
         creds = creds_file.read().strip()
-    match = re.search(rf"https?://(.*):(.*)@{github_instance}", creds)
+    # Anchor the host to the end of the authority so a stored credential for
+    # github.com.evil.example does not match github.com.
+    pattern = (
+        r"https?://([^:\s]+):([^@\s]+)@" + re.escape(github_instance) + r"(?:/|\s|$)"
+    )
+    match = re.search(pattern, creds)
     if match:
         return match.group(1), match.group(2)
     else:
         raise Exception(f"Failed to parse .git-credentials for {github_instance}")
+
+
+def get_token(github_instance):
+    """Resolve a token for the PR host. GITHUB_TOKEN applies only to github.com."""
+    if github_instance == "github.com":
+        env_token = os.getenv("GITHUB_TOKEN")
+        if env_token:
+            return env_token
+    try:
+        result = subprocess.run(
+            ["gh", "auth", "token", "--hostname", github_instance],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+    except Exception:
+        pass
+    return None
 
 
 def delete_all_comments(pr_url, user, token):
@@ -34,27 +60,38 @@ def delete_all_comments(pr_url, user, token):
     )
     owner, repo, _, number = parsed_url.path.strip("/").split("/")
 
-    # Get all comments on the pull request (paginated)
-    url = f"https://{base_url}/repos/{owner}/{repo}/issues/{number}/comments"
+    # Delete both issue comments and review comments on the pull request.
+    endpoints = [
+        f"https://{base_url}/repos/{owner}/{repo}/issues/{number}/comments",
+        f"https://{base_url}/repos/{owner}/{repo}/pulls/{number}/comments",
+    ]
     headers = {"Authorization": f"token {token}"}
-    comments = []
-    while url:
-        response = requests.get(url, headers=headers, params={"per_page": 100})
-        response.raise_for_status()
-        comments.extend(response.json())
-        url = response.links.get("next", {}).get("url")
-
-    # Delete all comments
-    for comment in comments:
-        comment_url = comment["url"]
-        print(f'Deleting comment: {comment["body"]}')
-        response = requests.delete(comment_url, headers=headers)
-        if response.status_code == 204:
-            print(f'Successfully deleted comment: {comment["body"]}')
-        else:
-            print(
-                f'Failed to delete comment: {comment["body"]}. Error: {response.text}'
+    failures = 0
+    for endpoint in endpoints:
+        url = endpoint
+        comments = []
+        while url:
+            response = requests.get(
+                url, headers=headers, params={"per_page": 100}, timeout=30
             )
+            response.raise_for_status()
+            comments.extend(response.json())
+            url = response.links.get("next", {}).get("url")
+
+        for comment in comments:
+            comment_url = comment["url"]
+            print(f'Deleting comment: {comment["body"]}')
+            response = requests.delete(comment_url, headers=headers, timeout=30)
+            if response.status_code == 204:
+                print(f'Successfully deleted comment: {comment["body"]}')
+            else:
+                print(
+                    f'Failed to delete comment: {comment["body"]}. Error: {response.text}',
+                    file=sys.stderr,
+                )
+                failures += 1
+    if failures:
+        raise Exception(f"{failures} comment(s) could not be deleted")
 
 
 if __name__ == "__main__":
@@ -77,9 +114,12 @@ if __name__ == "__main__":
     else:
         github_instance = parsed_url.netloc
 
-    user, token = parse_git_credentials(github_instance)
+    token = get_token(github_instance)
+    user = ""
+    if not token:
+        user, token = parse_git_credentials(github_instance)
     try:
         delete_all_comments(args.pr_url, user, token)
     except Exception as e:
-        print(f"Error: {e}")
+        print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

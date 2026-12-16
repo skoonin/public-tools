@@ -14,10 +14,10 @@ ktail [OPTIONS]
 
 | Flag | Description |
 |------|-------------|
-| `-c, --context PATTERN` | Kubernetes context (supports pattern matching) |
-| `-cx, --exclude-context PAT` | Exclude contexts matching pattern |
+| `-c, --context PATTERN` | Kubernetes context (exact name) |
+| `-cx, --exclude-context PAT` | Exclude the active context when it matches pattern |
 | `-n, --namespace NS` | Kubernetes namespace |
-| `-N, --exclude-namespace NS` | Exclude namespaces matching pattern |
+| `-N, --exclude-namespace NS` | Exclude the active namespace when it matches pattern |
 | `-A, --all-namespaces` | Search all namespaces |
 | `-d, --deployment NAME` | Deployment name or pattern |
 | `-p, --pod PATTERN` | Pod name regex pattern |

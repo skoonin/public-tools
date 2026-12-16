@@ -8,7 +8,8 @@ updates:
     commit-message:
       prefix: "ci"
 
-  # pip (for pre-commit hooks that use Python)
+  # pip covers pre-commit hooks and pipx script dependencies in requirements.txt.
+  # After a bump, run 'python3 tests/pipx-deps-check.py --fix'.
   - package-ecosystem: "pip"
     directory: "/"
     schedule:

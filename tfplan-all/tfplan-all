@@ -27,7 +27,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from types import FrameType
 
 __version__ = "1.1.0"
@@ -45,24 +45,63 @@ else:
 
 # Global interrupt event
 interrupted = Event()
+active_processes = []
+active_processes_lock = Lock()
 
 
 def signal_handler(signum: int, frame: FrameType | None) -> None:
     """Handle Ctrl+C and SIGTERM gracefully."""
     print(f"\n{YELLOW}Interrupt received, stopping...{RESET}")
     interrupted.set()
+    with active_processes_lock:
+        for process in list(active_processes):
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except Exception:
+                try:
+                    process.terminate()
+                except Exception:
+                    pass
+
+
+def run_process(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
+    """Run a command in its own process group so an interrupt can stop its children."""
+    process = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    with active_processes_lock:
+        active_processes.append(process)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except Exception:
+            process.kill()
+        stdout, stderr = process.communicate()
+        raise
+    finally:
+        with active_processes_lock:
+            if process in active_processes:
+                active_processes.remove(process)
+    return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
 
 def find_tf_dirs(target_dir: Path, patterns: tuple[str, ...]) -> list[Path]:
     """Find parent directories of paths matching patterns, excluding .terraform."""
-    return sorted(
-        {
-            tf.parent
-            for pattern in patterns
-            for tf in target_dir.rglob(pattern)
-            if ".terraform" not in tf.relative_to(target_dir).parts
-        }
-    )
+    matches: set[Path] = set()
+    for root, dirs, files in os.walk(target_dir):
+        dirs[:] = [d for d in dirs if d != ".terraform"]
+        root_path = Path(root)
+        for pattern in patterns:
+            for name in fnmatch.filter(files, pattern):
+                matches.add(root_path)
+    return sorted(matches)
 
 
 def run_terraform(
@@ -79,6 +118,8 @@ def run_terraform(
         rel_path = tf_dir.name
 
     plan_name = str(rel_path).replace("/", "-").replace("\\", "-") + ".tfplan.txt"
+    if rel_path == ".":
+        plan_name = f"{target_dir.name or 'root'}.tfplan.txt"
     plan_path = output_dir / plan_name
     log_path = output_dir / (plan_name.replace(".tfplan.txt", ".log"))
 
@@ -91,12 +132,8 @@ def run_terraform(
 
     try:
         # Run terraform init
-        init_result = subprocess.run(
-            [tf_bin, "init", "-input=false", "-no-color"],
-            cwd=tf_dir,
-            capture_output=True,
-            text=True,
-            timeout=300,  # 5 minute timeout for init
+        init_result = run_process(
+            [tf_bin, "init", "-input=false", "-no-color"], tf_dir, 300
         )
 
         if init_result.returncode != 0:
@@ -118,12 +155,8 @@ def run_terraform(
             result["message"] = "Interrupted after init"
             return result
 
-        plan_result = subprocess.run(
-            [tf_bin, "plan", "-input=false", "-no-color"],
-            cwd=tf_dir,
-            capture_output=True,
-            text=True,
-            timeout=600,  # 10 minute timeout for plan
+        plan_result = run_process(
+            [tf_bin, "plan", "-input=false", "-no-color"], tf_dir, 600
         )
 
         # Save plan output
@@ -256,7 +289,6 @@ def main() -> None:
 
     # Ensure output directory exists
     output_dir.mkdir(parents=True, exist_ok=True)
-
     # Find all terraform directories
     if not args.quiet:
         print(f"{BLUE}Scanning for terraform directories in: {target_dir}{RESET}")
@@ -440,7 +472,12 @@ def main() -> None:
     print(f"Plan files saved to: {output_dir}")
 
     # Exit with error if any failures
-    if results["init_failed"] or results["plan_failed"] or results["error"]:
+    if (
+        results["init_failed"]
+        or results["plan_failed"]
+        or results["error"]
+        or results["timeout"]
+    ):
         sys.exit(1)
     if interrupted.is_set():
         sys.exit(130)

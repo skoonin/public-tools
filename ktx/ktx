@@ -126,7 +126,10 @@ else
   done
 
   while true; do
-    read -r -p "Enter the number of the context to switch to: " selection
+    if ! read -r -p "Enter the number of the context to switch to: " selection; then
+      echo "No context selected." >&2
+      exit 1
+    fi
     if [[ "$selection" =~ ^[0-9]+$ ]] && ((selection >= 1 && selection <= num_results)); then
       context_name="${results[$((selection - 1))]}"
       break

@@ -5,7 +5,6 @@
 # ///
 
 import argparse
-import re
 import subprocess
 import sys
 
@@ -14,6 +13,25 @@ try:
 except ImportError:
     print("Error: GitPython not installed. Run: pip install GitPython", file=sys.stderr)
     sys.exit(1)
+
+
+def resolve_base_branch() -> str | None:
+    """Return the remote default branch, or None if it cannot be determined."""
+    symbolic = subprocess.run(
+        ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if symbolic.returncode == 0 and symbolic.stdout.strip():
+        return symbolic.stdout.strip().removeprefix("origin/")
+    remote_show_output = subprocess.run(
+        ["git", "remote", "show", "origin"], capture_output=True, text=True, timeout=30
+    ).stdout
+    for line in remote_show_output.splitlines():
+        if "HEAD branch" in line:
+            return line.split()[-1]
+    return None
 
 
 def file_exists_in_branch(repo, branch, file_path):
@@ -36,13 +54,9 @@ parser.add_argument(
     "--origin", default=None, help="The origin branch name (default: current branch)."
 )
 parser.add_argument(
-    "--base", default=None, help="The base branch name (default: main)."
+    "--base", default=None, help="The base branch name (default: remote HEAD)."
 )
 args = parser.parse_args()
-
-print(
-    f"Copying file changes from origin branch '{args.origin}' to destination branch '{args.destination}'...\n"
-)
 
 # Initialize the Git repository and get the origin and destination branches
 repo = git.Repo(".")
@@ -50,17 +64,17 @@ if args.origin:
     origin_branch = args.origin
 else:
     origin_branch = repo.active_branch.name
+
+print(
+    f"Copying file changes from origin branch '{origin_branch}' to destination branch '{args.destination}'...\n"
+)
+
 destination_branch_name = args.destination
 if args.base:
     base_branch = args.base
 else:
-    # Determine the default branch of the repository
-    remote_show_output = subprocess.run(
-        ["git", "remote", "show", "origin"], capture_output=True, text=True, timeout=30
-    ).stdout
-    match = re.search(r"HEAD branch: ([\w-]+)", remote_show_output)
-    if match:
-        base_branch = match.group(1)
+    base_branch = resolve_base_branch()
+    if base_branch:
         print(f"- Using default branch '{base_branch}' as base branch.")
     else:
         print("ERROR: Could not determine the default branch of the repository.")
@@ -95,9 +109,13 @@ if deleted_files:
     repo.index.commit(f"Deleted files: {deleted_files}")
 
 # Checkout the modified and added files from the origin branch into the working directory
-for file in modified_files + added_files:
-    if file_exists_in_branch(repo, origin_branch, file):
-        repo.git.checkout(origin_branch, file)
+existing_files = [
+    file
+    for file in modified_files + added_files
+    if file_exists_in_branch(repo, origin_branch, file)
+]
+if existing_files:
+    repo.git.checkout(origin_branch, "--", *existing_files)
 
 print(
     f"\nFile changes from origin branch '{origin_branch}' have been copied to destination branch '{destination_branch_name}'.\n"

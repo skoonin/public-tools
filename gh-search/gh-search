@@ -23,7 +23,10 @@ def get_token_from_env():
 def get_token_from_gitconfig():
     try:
         result = subprocess.run(
-            ["git", "config", "--get", "github.token"], capture_output=True, text=True
+            ["git", "config", "--get", "github.token"],
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
         if result.returncode == 0:
             return result.stdout.strip()
@@ -34,18 +37,8 @@ def get_token_from_gitconfig():
 
 def get_token_from_gh_cli():
     try:
-        result = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
-        if result.returncode == 0:
-            return result.stdout.strip()
-    except Exception:
-        pass
-    return None
-
-
-def get_token_from_1password():
-    try:
         result = subprocess.run(
-            ["op", "read", "op://Personal/GitHub/token"], capture_output=True, text=True
+            ["gh", "auth", "token"], capture_output=True, text=True, timeout=30
         )
         if result.returncode == 0:
             return result.stdout.strip()
@@ -57,6 +50,17 @@ def get_token_from_1password():
 def get_access_token(token=None, token_file=None):
     if token:
         return token
+
+    if token_file:
+        token_path = Path(os.path.expanduser(token_file))
+        if not token_path.is_file():
+            print(f"Error: token file '{token_path}' not found.", file=sys.stderr)
+            sys.exit(1)
+        token_value = token_path.read_text().strip()
+        if not token_value:
+            print(f"Error: token file '{token_path}' is empty.", file=sys.stderr)
+            sys.exit(1)
+        return token_value
 
     env_token = get_token_from_env()
     if env_token:
@@ -70,19 +74,12 @@ def get_access_token(token=None, token_file=None):
     if git_token:
         return git_token
 
-    op_token = get_token_from_1password()
-    if op_token:
-        return op_token
-
-    if token_file:
-        token_file = Path(os.path.expanduser(token_file))
-    else:
-        token_file = Path(os.path.expanduser("~/.github_token"))
+    token_file = Path(os.path.expanduser("~/.github_token"))
 
     if not token_file.is_file():
         print(
             "Error: no GitHub token found. Checked: GITHUB_TOKEN env, gh CLI, "
-            "git config, 1Password, and token file.",
+            "git config, and token file.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -109,8 +106,8 @@ def search_repositories(
     response = requests.get(url, headers=headers, timeout=30)
 
     if response.status_code != 200:
-        print(f"Error: {response.status_code}", file=sys.stderr)
-        return []
+        print(f"Error: GitHub API returned {response.status_code}", file=sys.stderr)
+        return None
 
     data = response.json()
     repos = []
@@ -141,8 +138,8 @@ def search_repos(
     response = requests.get(url, headers=headers, timeout=30)
 
     if response.status_code != 200:
-        print(f"Error: {response.status_code}", file=sys.stderr)
-        return []
+        print(f"Error: GitHub API returned {response.status_code}", file=sys.stderr)
+        return None
 
     data = response.json()
     repos = set()
@@ -261,7 +258,7 @@ def main():
     parser.add_argument(
         "-t",
         "--token",
-        help="GitHub access token. If not specified, the script will use the token from the default token file (~/.github_token).",
+        help="GitHub access token (deprecated: visible in shell history and process list; prefer GITHUB_TOKEN or --token-file).",
         default=None,
     )
     parser.add_argument(
@@ -291,7 +288,11 @@ def main():
     access_token = get_access_token(token=args.token, token_file=args.token_file)
 
     if args.repo:
+        if args.clone or args.edit:
+            parser.error("The --repo flag cannot be combined with --clone or --edit.")
         repos = search_repositories(args.query, access_token, args.org, args.url)
+        if repos is None:
+            sys.exit(1)
         print("\nMatching repositories:\n" + "-" * 80)
         for repo in repos:
             print(f"\nName: {repo['name']}")
@@ -308,6 +309,8 @@ def main():
         organization=args.org,
         github_api_base_url=args.url,
     )
+    if repos is None:
+        sys.exit(1)
 
     if args.clone:
         clone_directory = Path(os.path.expanduser(args.dir))

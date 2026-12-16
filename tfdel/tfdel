@@ -3,6 +3,7 @@
 import argparse
 import os
 import shutil
+import sys
 
 
 def get_dir_size(path):
@@ -14,7 +15,19 @@ def get_dir_size(path):
     return total_size / (1024 * 1024 * 1024)
 
 
+def format_size(size_gb):
+    """Format a size given in GB using MB, GB, or TB."""
+    if size_gb < 1:
+        return f"{size_gb * 1024:.2f} MB"
+    if size_gb >= 1024:
+        return f"{size_gb / 1024:.2f} TB"
+    return f"{size_gb:.2f} GB"
+
+
 def delete_terraform_files(path):
+    if not os.path.isdir(path):
+        print(f"Error: {path} is not a directory", file=sys.stderr)
+        sys.exit(1)
     total_saved_space = 0
     found_files = False
     for root, dirs, files in os.walk(path):
@@ -24,7 +37,7 @@ def delete_terraform_files(path):
                 file_size = os.path.getsize(file_path) / (1024 * 1024 * 1024)
                 os.remove(file_path)
                 total_saved_space += file_size
-                print(f"Deleted file {file_path} ({file_size:.2f} GB)")
+                print(f"Deleted file {file_path} ({format_size(file_size)})")
                 found_files = True
         for dir in dirs:
             if dir == ".terraform":
@@ -32,15 +45,10 @@ def delete_terraform_files(path):
                 dir_size = get_dir_size(dir_path)
                 shutil.rmtree(dir_path)
                 total_saved_space += dir_size
-                print(f"Deleted directory {dir_path} ({dir_size:.2f} GB)")
+                print(f"Deleted directory {dir_path} ({format_size(dir_size)})")
                 found_files = True
     if found_files:
-        if total_saved_space >= 1024:
-            total_saved_space /= 1024
-            unit = "TB"
-        else:
-            unit = "GB"
-        print(f"Total saved space: {total_saved_space:.2f} {unit}")
+        print(f"Total saved space: {format_size(total_saved_space)}")
     else:
         print("No .terraform.lock.hcl files or .terraform directories found.")
 

@@ -22,7 +22,8 @@ github-delete-pr-comments https://github.com/my-org/my-repo/pull/42
 
 ## Notes
 
-- Reads credentials from `~/.git-credentials`
+- Deletes both issue comments and review (inline) comments on the pull request
+- Token is read from `GITHUB_TOKEN` (github.com only), then `gh auth token --hostname <host>`, then `~/.git-credentials`
 - Supports both github.com and GitHub Enterprise (on-premises) instances
 
 ## Requirements

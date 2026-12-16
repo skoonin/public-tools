@@ -8,8 +8,12 @@
 #
 set -euo pipefail
 
-BREW_BIN="/opt/homebrew/bin"
-BREW_CELLAR="/opt/homebrew/Cellar"
+BREW_PREFIX="${BREW_PREFIX:-$(brew --prefix 2>/dev/null || true)}"
+if [[ -z "$BREW_PREFIX" ]]; then
+    BREW_PREFIX="/opt/homebrew"
+fi
+BREW_BIN="${BREW_PREFIX}/bin"
+BREW_CELLAR="${BREW_PREFIX}/Cellar"
 
 # Colors for output
 RED='\033[0;31m'
@@ -31,12 +35,15 @@ get_installed_versions() {
             versions+=("${dir##*@}")
         fi
     done
+    if [[ ${#versions[@]} -eq 0 ]]; then
+        return 0
+    fi
     echo "${versions[*]}"
 }
 
 # Get the latest installed version
 get_latest_version() {
-    get_installed_versions | tr ' ' '\n' | sort -V | tail -1
+    get_installed_versions | tr ' ' '\n' | awk -F. 'NF > 1' | sort -t. -k1,1n -k2,2n | tail -1
 }
 
 # Get currently linked version (if symlinks work)
@@ -64,7 +71,7 @@ get_cellar_path() {
     # Find the latest installed patch version
     local latest
     # shellcheck disable=SC2012
-    latest=$(ls -1 "$cellar_base" 2>/dev/null | sort -V | tail -1)
+    latest=$(ls -1 "$cellar_base" 2>/dev/null | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
 
     if [[ -z "$latest" ]]; then
         return 1
@@ -249,9 +256,9 @@ main() {
     # Determine version to use
     if [[ -z "$version" ]]; then
         version=$(get_current_version)
-        if [[ -z "$version" ]]; then
+        if [[ -z "$version" ]] || ! get_cellar_path "$version" >/dev/null 2>&1; then
             version=$(get_latest_version)
-            log_warn "Current version unknown, using latest: $version"
+            log_warn "Current version unknown or broken, using latest: $version"
         else
             log_info "Using current version: $version"
         fi

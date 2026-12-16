@@ -132,12 +132,28 @@ def get_default_branch() -> str:
     raise typer.Exit(1)
 
 
+def current_head() -> str:
+    """Return the checked-out branch name, or the commit on a detached HEAD.
+
+    rev-parse --abbrev-ref returns heads/<name> when a tag shares the branch
+    name, which would not match names from the branch listing.
+    """
+    branch = subprocess.run(
+        ["git", "branch", "--show-current"], capture_output=True, text=True
+    ).stdout.strip()
+    if branch:
+        return branch
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, text=True
+    ).stdout.strip()
+
+
 @contextmanager
 def preserve_branch():
     """Save and restore the current branch and stash dirty work"""
-    original = run_command(["git", "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+    original = current_head()
 
-    # Only stash tracked changes — untracked-only won't create a stash entry
+    # Only stash tracked changes. Untracked-only changes won't create a stash entry.
     status = run_command(["git", "status", "--porcelain"]).stdout.strip()
     has_tracked_changes = any(
         not line.startswith("??") for line in status.splitlines() if line.strip()
@@ -150,14 +166,9 @@ def preserve_branch():
     try:
         yield original
     finally:
-        # Fully defensive — never mask the original exception
+        # Fully defensive, never mask the original exception
         try:
-            current = subprocess.run(
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                capture_output=True,
-                text=True,
-            )
-            if current.returncode == 0 and current.stdout.strip() != original:
+            if current_head() != original:
                 subprocess.run(
                     ["git", "checkout", original],
                     capture_output=True,
@@ -206,8 +217,7 @@ def clear_branch_runs(
         # Get current branch if none specified
         branch_name = branch
         if not branch_name:
-            result = run_command(["git", "rev-parse", "--abbrev-ref", "HEAD"])
-            branch_name = result.stdout.strip()
+            branch_name = current_head()
 
         # Get run IDs with manual pagination using --created filter
         log(f"Fetching workflow runs for branch '{branch_name}'...")
@@ -322,6 +332,7 @@ def clear_branch_runs(
             log(
                 f"Deleted {successful_deletions}/{len(run_ids)} runs. {len(failed_deletions)} failed."
             )
+            raise typer.Exit(1)
         else:
             log(f"Deleted all {successful_deletions} runs.")
 
@@ -388,16 +399,19 @@ def delete_merged_local_branches(
                     raise typer.Exit(1)
 
         with preserve_branch():
-            current_branch_name = run_command(
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"]
-            ).stdout.strip()
+            current_branch_name = current_head()
 
             if current_branch_name != base_branch_name:
                 run_command(["git", "checkout", base_branch_name])
 
             run_command(["git", "pull", "--prune"])
 
-            protected_branches = {"main", "master", base_branch_name}
+            protected_branches = {
+                "main",
+                "master",
+                base_branch_name,
+                current_branch_name,
+            }
 
             # git branch --merged is used only to choose the deletion flag
             # (-d safe vs -D force). It is NOT used as a merge signal because
@@ -411,7 +425,7 @@ def delete_merged_local_branches(
                     "--merged",
                     base_branch_name,
                     "--format",
-                    "%(refname:short)",
+                    "%(refname:lstrip=2)",
                 ]
             )
             git_merged = set(
@@ -422,7 +436,7 @@ def delete_merged_local_branches(
 
             # Phase 1: Squash/rebase merge detection via git cherry
             all_branches_result = run_command(
-                ["git", "branch", "--format", "%(refname:short)"]
+                ["git", "branch", "--format", "%(refname:lstrip=2)"]
             )
             all_local = [
                 b.strip()
@@ -430,25 +444,44 @@ def delete_merged_local_branches(
                 if b.strip() and b.strip() not in protected_branches
             ]
 
+            # A branch tip that is the second parent of a merge commit on base
+            # was merged with a merge commit. Reachability alone is not enough,
+            # because a branch created from base and never used is reachable too.
+            merge_parents_result = run_command(
+                ["git", "rev-list", "--merges", "--parents", base_branch_name],
+                check=False,
+            )
+            merged_tips: set[str] = set()
+            if merge_parents_result.returncode == 0:
+                for line in merge_parents_result.stdout.splitlines():
+                    merged_tips.update(line.split()[2:])
+
             for branch in all_local:
                 try:
                     cherry = run_command(
-                        ["git", "cherry", base_branch_name, branch], check=False
+                        ["git", "cherry", base_branch_name, f"refs/heads/{branch}"],
+                        check=False,
                     )
                     if cherry.returncode == 0:
                         lines = cherry.stdout.splitlines()
                         unmerged = [line for line in lines if line.startswith("+")]
-                        # Only mark merged if cherry produced output (has - lines).
-                        # Empty output means no unique commits, not "all merged".
                         if lines and not unmerged:
                             confirmed_merged.add(branch)
+                        elif not lines:
+                            tip = run_command(
+                                ["git", "rev-parse", f"refs/heads/{branch}"],
+                                check=False,
+                            ).stdout.strip()
+                            if tip in merged_tips:
+                                confirmed_merged.add(branch)
                 except Exception:
                     pass
 
-            # Phase 2: GitHub API — the authoritative source for merged PRs.
-            # Catches ff-merges and squash-merges where cherry fails.
+            # Phase 2, the GitHub API, is the authoritative source for merged PRs.
+            # Catches ff-merges and squash-merges where cherry fails. One lookup
+            # per unchecked local branch keeps the API calls bounded.
             unchecked = [b for b in all_local if b not in confirmed_merged]
-            if unchecked:
+            for branch in unchecked:
                 try:
                     gh_result = run_command(
                         [
@@ -457,24 +490,47 @@ def delete_merged_local_branches(
                             "list",
                             "--state",
                             "merged",
+                            "--head",
+                            branch,
                             "--limit",
-                            "200",
+                            "1",
                             "--json",
-                            "headRefName",
+                            "headRefOid",
                             "--jq",
-                            ".[].headRefName",
+                            ".[].headRefOid",
                         ],
                         check=False,
                     )
-                    if gh_result.returncode == 0:
-                        gh_merged = set(
-                            b.strip()
-                            for b in gh_result.stdout.splitlines()
-                            if b.strip()
+                    if gh_result.returncode != 0:
+                        # gh failed (auth, network, rate limit or not a GitHub
+                        # repo), so the remaining lookups would fail too
+                        log(
+                            "Skipped the GitHub check because gh pr list failed, "
+                            "so squash and fast-forward merges may be missed",
+                            err=True,
                         )
-                        for branch in unchecked:
-                            if branch in gh_merged:
-                                confirmed_merged.add(branch)
+                        break
+                    pr_head = gh_result.stdout.strip()
+                    if not pr_head:
+                        continue
+                    tip = run_command(
+                        ["git", "rev-parse", f"refs/heads/{branch}"], check=False
+                    )
+                    local_tip = tip.stdout.strip()
+                    # A reused branch name with newer local commits is not merged
+                    contained = run_command(
+                        ["git", "merge-base", "--is-ancestor", local_tip, pr_head],
+                        check=False,
+                    )
+                    if local_tip == pr_head or contained.returncode == 0:
+                        confirmed_merged.add(branch)
+                except FileNotFoundError:
+                    log(
+                        "Skipped the GitHub check because gh is not installed, "
+                        "so squash and fast-forward merges may be missed",
+                        err=True,
+                    )
+                    break
                 except Exception:
                     pass
 

@@ -12,7 +12,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Parse tag
         id: parse
@@ -24,17 +24,26 @@ jobs:
           echo "tool=$TOOL_NAME" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Verify tool exists
+      - name: Verify tool exists and tag is well-formed
         env:
           TOOL: ${{ steps.parse.outputs.tool }}
+          VERSION: ${{ steps.parse.outputs.version }}
         run: |
+          if [[ ! "$TOOL" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "Error: Invalid tool name '$TOOL'"
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: Invalid version '$VERSION'"
+            exit 1
+          fi
           if [ ! -d "$TOOL" ]; then
             echo "Error: Tool directory '$TOOL' does not exist"
             exit 1
           fi
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: "${{ steps.parse.outputs.tool }} ${{ steps.parse.outputs.version }}"
           tag_name: ${{ steps.parse.outputs.tag }}

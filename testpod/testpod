@@ -40,6 +40,7 @@ if args.delete:
         subprocess.run(kubectl_command, check=True)
     except subprocess.CalledProcessError as e:
         print(f"Error deleting pod: {e}", file=sys.stderr)
+        sys.exit(1)
 else:
     kubectl_command.extend(["apply", "-f", "-"])
     pod_manifest = f"""
@@ -65,12 +66,27 @@ spec:
             )
             sys.exit(1)
         if args.shell:
+            wait_command = ["kubectl"]
+            if args.context:
+                wait_command.extend(["--context", args.context])
+            if args.namespace:
+                wait_command.extend(["--namespace", args.namespace])
+            wait_command.extend(
+                ["wait", "--for=condition=Ready", f"pod/{args.name}", "--timeout=60s"]
+            )
+            try:
+                subprocess.run(wait_command, check=True)
+            except subprocess.CalledProcessError as e:
+                print(f"Error waiting for pod readiness: {e}", file=sys.stderr)
+                sys.exit(1)
             shell_command = ["kubectl"]
             if args.context:
                 shell_command.extend(["--context", args.context])
             if args.namespace:
                 shell_command.extend(["--namespace", args.namespace])
             shell_command.extend(["exec", "-it", args.name, "--", "bash"])
-            subprocess.run(shell_command)
+            result = subprocess.run(shell_command)
+            sys.exit(result.returncode)
     except Exception as e:
         print(f"Error deploying pod: {e}", file=sys.stderr)
+        sys.exit(1)

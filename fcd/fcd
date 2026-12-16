@@ -283,17 +283,16 @@ done < <(find "$search_dir" -maxdepth "$depth" -type d -name "*$search_term*" ${
 
 num_results=${#results[@]}
 
-# No results found
-if (( num_results == 0 )); then
-    echo "No directories found matching '$search_term' in $search_dir (depth: $depth)" >&2
-    exit 1
-fi
+# Choose a directory from the current results array, setting search_dir.
+# For multiple results a numbered menu is shown when a TTY is available.
+choose_match() {
+    local label="$1"
 
-# One result found
-if (( num_results == 1 )); then
-    search_dir="${results[0]}"
-else
-    # Multiple results found, check if TTY is available for interactive selection
+    if (( num_results == 1 )); then
+        search_dir="${results[0]}"
+        return 0
+    fi
+
     if [[ ! -t 0 ]]; then
         echo "Error: Multiple matches found but no TTY available." >&2
         echo "Matches:" >&2
@@ -301,25 +300,35 @@ else
             echo "  $((i + 1)). ${results[$i]}" >&2
         done
         echo "Use additional search term or base/depth flags to narrow results." >&2
-        exit 1
+        return 1
     fi
 
-    # Display a menu for user to select from
-    echo "Found $num_results directories matching '$search_term':" >&2
+    echo "Found $num_results directories matching '$label':" >&2
     for i in "${!results[@]}"; do
         echo "  $((i + 1)). ${results[$i]}" >&2
     done
 
     while true; do
-        read -rp "Select [1-$num_results]: " selection </dev/tty
-        if (( selection >= 1 && selection <= num_results )) 2>/dev/null; then
+        if ! read -rp "Select [1-$num_results]: " selection </dev/tty; then
+            echo "No directory selected." >&2
+            return 1
+        fi
+        if [[ "$selection" =~ ^[0-9]+$ ]] && (( selection >= 1 && selection <= num_results )); then
             search_dir="${results[$((selection - 1))]}"
-            break
+            return 0
         else
             echo "Invalid selection." >&2
         fi
     done
+}
+
+# No results found
+if (( num_results == 0 )); then
+    echo "No directories found matching '$search_term' in $search_dir (depth: $depth)" >&2
+    exit 1
 fi
+
+choose_match "$search_term" || exit 1
 
 # If a second search term is provided, search within the chosen directory
 if [[ -n "$second_term" ]]; then
@@ -335,34 +344,7 @@ if [[ -n "$second_term" ]]; then
         exit 1
     fi
 
-    if (( num_results == 1 )); then
-        search_dir="${results[0]}"
-    else
-        # Multiple results found for second term, check if TTY is available
-        if [[ ! -t 0 ]]; then
-            echo "Error: Multiple matches found but no TTY available." >&2
-            echo "Matches:" >&2
-            for i in "${!results[@]}"; do
-                echo "  $((i + 1)). ${results[$i]}" >&2
-            done
-            exit 1
-        fi
-
-        echo "Found $num_results directories matching '$second_term':" >&2
-        for i in "${!results[@]}"; do
-            echo "  $((i + 1)). ${results[$i]}" >&2
-        done
-
-        while true; do
-            read -rp "Select [1-$num_results]: " selection </dev/tty
-            if (( selection >= 1 && selection <= num_results )) 2>/dev/null; then
-                search_dir="${results[$((selection - 1))]}"
-                break
-            else
-                echo "Invalid selection." >&2
-            fi
-        done
-    fi
+    choose_match "$second_term" || exit 1
 fi
 
 # Output the final path to stdout (this is the only stdout output)

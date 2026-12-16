@@ -190,15 +190,21 @@ main() {
         fi
     fi
 
-    echo "$offline_runners" | while IFS=$'\t' read -r id name; do
+    local failures=0
+    while IFS=$'\t' read -r id name; do
         log_info "Deleting runner: $name (ID: $id)..."
         if delete_runner "$org" "$repo" "$id"; then
             log_ok "Deleted: $name"
         else
             log_error "Failed to delete: $name"
+            failures=$((failures + 1))
         fi
-    done
+    done <<< "$offline_runners"
 
+    if [[ $failures -gt 0 ]]; then
+        log_error "Done with $failures failed deletion(s)"
+        exit 1
+    fi
     log_ok "Done"
 }
 

@@ -26,6 +26,27 @@ def represent_ordereddict(dumper, data):
 yaml.add_representer(OrderedDict, represent_ordereddict, Dumper=yaml.SafeDumper)
 
 
+def sort_mappings_by_key(items, key):
+    """Sort a list of mappings by key in place and move key to the front of each."""
+    try:
+        items.sort(key=lambda item: item[key])
+    except KeyError:
+        print(f"Error: key '{key}' not found in all items", file=sys.stderr)
+        sys.exit(1)
+    for position, item in enumerate(items):
+        items[position] = OrderedDict(
+            sorted(item.items(), key=lambda entry: entry[0] != key)
+        )
+
+
+def is_list_of_mappings(value):
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(item, dict) for item in value)
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Sort a YAML file by a specified key.",
@@ -55,36 +76,23 @@ def main():
         print(f"Error: invalid YAML in {args.filename}: {e}", file=sys.stderr)
         sys.exit(1)
 
-    # Extract the list to sort - handle both root list and dict with list values
+    # Sort the root list, or every list of mappings under a root mapping.
+    # Lists of plain values have no key to sort by and are left as they are.
     if isinstance(loaded, dict):
-        data = None
-        for value in loaded.values():
-            if isinstance(value, list):
-                data = value
-                break
-        if data is None:
-            print("Error: no list found in YAML structure", file=sys.stderr)
+        lists = [value for value in loaded.values() if is_list_of_mappings(value)]
+        if not lists:
+            print("Error: no list of mappings found in YAML structure", file=sys.stderr)
             sys.exit(1)
+        for items in lists:
+            sort_mappings_by_key(items, args.key)
+    elif is_list_of_mappings(loaded):
+        sort_mappings_by_key(loaded, args.key)
     else:
-        if not isinstance(loaded, list):
-            print(
-                f"Error: expected a YAML list, got {type(loaded).__name__}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        data = loaded
-
-    try:
-        data.sort(key=lambda x: x[args.key])
-    except KeyError:
-        print(f"Error: key '{args.key}' not found in all items", file=sys.stderr)
-        sys.exit(1)
-
-    # Reorder each block so that the specified key is first
-    for i in range(len(data)):
-        data[i] = OrderedDict(
-            sorted(data[i].items(), key=lambda item: item[0] != args.key)
+        print(
+            f"Error: expected a YAML list of mappings, got {type(loaded).__name__}",
+            file=sys.stderr,
         )
+        sys.exit(1)
 
     sorted_yaml = yaml.dump(
         loaded, Dumper=yaml.SafeDumper, default_flow_style=False, sort_keys=False

@@ -5,66 +5,125 @@
 # ///
 
 import argparse
-import os
-import tempfile
+import copy
+import math
+import sys
 import yaml
-import subprocess
+
+MISSING = object()
 
 
 def merge_yaml_files(file1, file2, output_file, comment=None):
+    if comment is not None and ("\n" in comment or "\r" in comment):
+        print("Error: --comment must be a single line", file=sys.stderr)
+        sys.exit(1)
+
     # Load the default and custom YAML files
     with open(file1, "r") as file:
         default_data = yaml.safe_load(file)
     with open(file2, "r") as file:
         custom_data = yaml.safe_load(file)
 
-    # Merge the custom data into the default data
-    merged_data = merge_dicts(default_data or {}, custom_data or {})
+    if custom_data is not None and not isinstance(custom_data, dict):
+        print("Error: second file must be a YAML mapping", file=sys.stderr)
+        sys.exit(1)
+
+    default_dict = default_data if isinstance(default_data, dict) else {}
+    custom_dict = custom_data if isinstance(custom_data, dict) else {}
+    # Snapshot the base before merging, since merge_dicts mutates it in place
+    base_snapshot = copy.deepcopy(default_dict)
+    merged_data = merge_dicts(default_dict, custom_dict)
 
     if comment:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
-            yaml.safe_dump(merged_data, tmp, default_flow_style=False)
-            tmp_path = tmp.name
-        try:
-            add_comments(file1, tmp_path, output_file, comment)
-        finally:
-            os.unlink(tmp_path)
+        output = annotate_changes(base_snapshot, merged_data, comment)
     else:
-        with open(output_file, "w") as f:
-            yaml.safe_dump(merged_data, f, default_flow_style=False)
+        output = yaml.safe_dump(merged_data, default_flow_style=False)
+    with open(output_file, "w") as f:
+        f.write(output)
 
 
 def merge_dicts(default_dict, custom_dict):
-    # Recursively merge dictionaries
+    # Recursively merge dictionaries. Replace non-mapping values instead of
+    # recursing into them.
     for key, value in custom_dict.items():
-        if isinstance(value, dict):
-            default_dict[key] = merge_dicts(default_dict.get(key, {}), value)
+        existing = default_dict.get(key)
+        if isinstance(value, dict) and isinstance(existing, dict):
+            default_dict[key] = merge_dicts(existing, value)
+        elif isinstance(value, dict):
+            default_dict[key] = merge_dicts({}, value)
         else:
             default_dict[key] = value
     return default_dict
 
 
-def add_comments(file1, file2, output_file, comment):
-    # Use yq to find the differences between the two files
-    diff_output = subprocess.check_output(
-        [
-            "yq",
-            "eval-all",
-            "select(fileIndex ==  0) * select(fileIndex ==  1)",
-            file1,
-            file2,
-        ]
-    )
-    diff_lines = diff_output.decode("utf-8").splitlines()
+def values_differ(old, new):
+    if type(old) is not type(new):
+        return True
+    if isinstance(old, float) and math.isnan(old) and math.isnan(new):
+        return False
+    return old != new
 
-    # Write the merged data to the output file with comments added to the changed lines
-    with open(output_file, "w") as out_file:
-        for line in diff_lines:
-            if line.startswith("-") or line.startswith("+"):
-                # Add the comment to the changed lines
-                out_file.write(line.rstrip() + f" # {comment}\n")
-            else:
-                out_file.write(line + "\n")
+
+def changed_paths(base, merged, path=()):
+    """Return key paths whose value in merged differs from base."""
+    changed = set()
+    for key, value in merged.items():
+        key_path = path + (key,)
+        old = base.get(key, MISSING) if isinstance(base, dict) else MISSING
+        if isinstance(value, dict) and isinstance(old, dict):
+            changed |= changed_paths(old, value, key_path)
+        elif old is MISSING or values_differ(old, value):
+            changed.add(key_path)
+    return changed
+
+
+def find_comment_lines(node, path, changed, trailing, above):
+    """Map changed key paths to output lines using the composed YAML tree."""
+    if not isinstance(node, yaml.MappingNode):
+        return
+    for key_node, value_node in node.value:
+        # Load the key so true, null and 1.5 match the keys in changed_paths
+        key_path = path + (yaml.safe_load(yaml.serialize(key_node)),)
+        if key_path not in changed:
+            find_comment_lines(value_node, key_path, changed, trailing, above)
+            continue
+        key_line = key_node.start_mark.line
+        single_line_scalar = (
+            isinstance(value_node, yaml.ScalarNode)
+            and value_node.style in (None, "'", '"')
+            and value_node.start_mark.line == key_line
+            and value_node.end_mark.line == key_line
+        )
+        if single_line_scalar:
+            trailing.add(key_line)
+        else:
+            # Multi-line values and nested blocks get the comment on its own line
+            above[key_line] = key_node.start_mark.column
+
+
+def annotate_changes(base, merged, comment):
+    dump_options = {"default_flow_style": False, "width": float("inf")}
+    text = yaml.safe_dump(merged, **dump_options)
+    changed = changed_paths(base, merged)
+    trailing: set[int] = set()
+    above: dict[int, int] = {}
+    find_comment_lines(yaml.compose(text), (), changed, trailing, above)
+
+    output_lines = []
+    for index, line in enumerate(text.splitlines()):
+        if index in above:
+            output_lines.append(" " * above[index] + f"# {comment}")
+        output_lines.append(f"{line} # {comment}" if index in trailing else line)
+    annotated = "\n".join(output_lines) + "\n"
+
+    # Compare re-dumped text rather than values, so NaN still counts as equal
+    if yaml.safe_dump(yaml.safe_load(annotated), **dump_options) != text:
+        print(
+            "Warning: comments would change values, so the output has no comments",
+            file=sys.stderr,
+        )
+        return text
+    return annotated
 
 
 def main():
