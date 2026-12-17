@@ -302,11 +302,17 @@ grep -A1 '^EOT$' plainheredoc/main.tf | grep -qx '}' || fail "plain heredoc bloc
 [[ "$(head -n 1 plainheredoc/main.tf)" == 'output "a" {' ]] || fail "blocks around a plain heredoc not sorted"
 echo "ok: plain heredoc with column-0 HCL"
 
-# Case 11d: dashed, => and own-line heredocs are tracked, and << in a trailing comment is not a heredoc
+# Case 11d: dashed, ternary, => and own-line heredocs are tracked, and << in a trailing comment is not a heredoc
 mkdir dashheredoc
 cat > dashheredoc/main.tf <<'HCL'
 resource "local_file" "z" {
   count   = 1 # see <<NEVER
+  name    = "a" # maps a => <<NEVER
+  label   = "b" // note: <<NEVER
+  url     = "http://x#y" == "z" ? <<-TERN
+module "ternary" {
+}
+  TERN
   content = <<END-OF-DOC
 module "net" {
   source = "./net"
@@ -336,7 +342,7 @@ awk 'NF == 0 {exit} {print}' dashheredoc/main.tf > dash.got
 diff dash.want dash.got > /dev/null || fail "heredoc content changed or split"
 [[ "$(grep -E '^(resource|variable) ' dashheredoc/main.tf | tr '\n' '|')" == 'resource "local_file" "z" {|variable "a" {}|variable "b" {}|' ]] ||
     fail "blocks around heredocs not sorted"
-echo "ok: dashed, => and own-line heredocs, heredoc text in a trailing comment"
+echo "ok: dashed, ternary, => and own-line heredocs, heredoc text in a trailing comment"
 
 # Case 12: a multi-line /* */ comment and a file header stay intact
 mkdir blockcomment
