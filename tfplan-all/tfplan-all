@@ -30,7 +30,7 @@ from pathlib import Path
 from threading import Event, Lock
 from types import FrameType
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 # ANSI colors (disabled if not a TTY or NO_COLOR is set)
 if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
