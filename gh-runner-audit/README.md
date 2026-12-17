@@ -32,10 +32,10 @@ gh-runner-audit --org my-org --skip-repo-runners
 ## Output
 
 Tabular output showing per-repository:
-- Repository name
-- Workflow count and status
+- Repository name and whether workflows exist (`has_workflows`)
 - Runner groups assigned
-- Runner counts (org-level and repo-level)
+- Repo-level runner count
+- Runner labels referenced in workflow files (`runners_in_use`, first 20 workflow files)
 
 ## Requirements
 

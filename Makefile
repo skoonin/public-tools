@@ -10,7 +10,7 @@ INSTALL_DIR ?= ~/.local/bin
 # Dynamically discover all tools (directories with matching executable)
 TOOLS = $(shell for dir in */; do \
 	tool=$$(basename "$$dir"); \
-	if [ -f "$$dir$$tool" ]; then \
+	if [ -x "$$dir$$tool" ]; then \
 		echo "$$dir$$tool"; \
 	fi; \
 done)

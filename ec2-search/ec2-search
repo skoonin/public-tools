@@ -18,7 +18,7 @@ def get_regions(profile):
     Gets a list of all regions in which the given profile has access.
     """
     output = subprocess.check_output(
-        ["aws", "ec2", "describe-regions", "--profile", profile],
+        ["aws", "ec2", "describe-regions", "--profile", profile, "--output", "json"],
         timeout=60,
     )
     regions = [region["RegionName"] for region in json.loads(output)["Regions"]]
@@ -27,46 +27,27 @@ def get_regions(profile):
 
 def get_instances(region, profile):
     """
-    Gets a list of all EC2 instances from each availability zone of a given region.
+    Gets a list of all EC2 instances in a region.
     Returns a list of dictionaries, where each dictionary contains information about an EC2 instance.
     """
-    # Get the list of availability zones for the region
-    zones = subprocess.check_output(
+    # One describe-instances call per region returns all instances with their AZ.
+    output = subprocess.check_output(
         [
             "aws",
             "ec2",
-            "describe-availability-zones",
+            "describe-instances",
             "--region",
             region,
             "--profile",
             profile,
+            "--query",
+            "Reservations[].Instances[]",
+            "--output",
+            "json",
         ],
-        timeout=60,
+        timeout=120,
     )
-    zones = [zone["ZoneName"] for zone in json.loads(zones)["AvailabilityZones"]]
-
-    # Get information about each EC2 instance in each availability zone
-    instances = []
-    for zone in zones:
-        output = subprocess.check_output(
-            [
-                "aws",
-                "ec2",
-                "describe-instances",
-                "--region",
-                region,
-                "--profile",
-                profile,
-                "--filters",
-                f"Name=availability-zone,Values={zone}",
-                "--query",
-                "Reservations[].Instances[]",
-            ],
-            timeout=120,
-        )
-        instances += json.loads(output)
-
-    return instances
+    return json.loads(output)
 
 
 def get_instances_by_region(region, profile):

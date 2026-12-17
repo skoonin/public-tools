@@ -19,14 +19,20 @@ def run_kubectl(args: list[str]) -> str:
     other resources even if one kubectl command fails (e.g., resource type
     doesn't exist in cluster).
     """
+    stdout, _ = run_kubectl_status(args)
+    return stdout
+
+
+def run_kubectl_status(args: list[str]) -> tuple[str, int]:
+    """Execute kubectl command and return (stdout, returncode)."""
     cmd = ["kubectl"] + args
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if result.returncode != 0:
         print(f"Warning: Command failed: {' '.join(cmd)}", file=sys.stderr)
         if result.stderr.strip():
             print(f"Error: {result.stderr.strip()}", file=sys.stderr)
-        return ""
-    return result.stdout.strip()
+        return "", result.returncode
+    return result.stdout.strip(), 0
 
 
 def print_info(message: str, quiet: bool = False) -> None:
@@ -43,17 +49,25 @@ def get_contexts(contexts: list[str]) -> list[str]:
     return contexts
 
 
-def get_all_resources() -> list[dict]:
-    """Fetch all resources from kubectl as JSON."""
-    output = run_kubectl(["get", "all", "--all-namespaces", "-o", "json"])
+def get_all_resources(context: str) -> tuple[list[dict], int]:
+    """Fetch all resources from kubectl as JSON for a context.
+
+    Returns (items, returncode) so callers can distinguish a failed query
+    from a cluster with no resources.
+    """
+    output, rc = run_kubectl_status(
+        ["get", "all", "--all-namespaces", "--context", context, "-o", "json"]
+    )
+    if rc != 0:
+        return [], rc
     if not output:
-        return []
+        return [], 0
     try:
         data = json.loads(output)
-        return data.get("items", [])
+        return data.get("items", []), 0
     except json.JSONDecodeError as e:
         print(f"Error parsing kubectl output: {e}", file=sys.stderr)
-        return []
+        return [], 1
 
 
 def filter_by_key(items: list[dict], search_type: str, key: str) -> list[dict]:
@@ -106,10 +120,10 @@ def filter_by_key_value(
 
         match = False
         if search_type in ("both", "labels"):
-            if key in labels and value in str(labels[key]):
+            if key in labels and str(labels[key]) == value:
                 match = True
         if search_type in ("both", "annotations"):
-            if key in annotations and value in str(annotations[key]):
+            if key in annotations and str(annotations[key]) == value:
                 match = True
 
         if match:
@@ -156,19 +170,26 @@ def get_resources(
     keys: list[str],
     values: list[str],
     key_value_pairs: list[tuple[str, str]],
+    filters: list[tuple[str, str]],
     quiet: bool = False,
-) -> list[dict]:
-    """Search for resources across contexts."""
+) -> tuple[list[dict], list[str]]:
+    """Search for resources across contexts.
+
+    Returns (resources, failed_contexts) so the caller can exit non-zero when
+    kubectl failed for a context instead of presenting empty results as success.
+    """
     resources = []
+    failed_contexts: list[str] = []
     all_search_keys = keys + [pair[0] for pair in key_value_pairs]
     all_search_values = values + [pair[1] for pair in key_value_pairs]
-
     for context in contexts:
-        print_info(f"Switching to context: {context}", quiet)
-        run_kubectl(["config", "use-context", context])
+        print_info(f"Searching context: {context}", quiet)
 
-        # Fetch all resources once per context
-        items = get_all_resources()
+        # Fetch all resources once per context, passing --context so the
+        # user's current-context is never modified.
+        items, rc = get_all_resources(context)
+        if rc != 0:
+            failed_contexts.append(context)
         if not items:
             continue
 
@@ -193,17 +214,26 @@ def get_resources(
                 for item in filter_by_key_value(items, search_type, key, value)
             )
 
-        # Parse matching resources
+        # Parse matching resources. Filters see the full labels and annotations,
+        # not just the ones parse_resource keeps for output.
         for item in items:
             item_id = item["metadata"]["name"] + item["metadata"].get("namespace", "")
             if item_id in filtered_items:
                 resource = parse_resource(
                     item, all_search_keys, all_search_values, context
                 )
+                metadata = item.get("metadata", {})
+                if not apply_filters(
+                    resource,
+                    filters,
+                    metadata.get("labels") or {},
+                    metadata.get("annotations") or {},
+                ):
+                    continue
                 if resource["labels"] or resource["annotations"]:
                     resources.append(resource)
 
-    return resources
+    return resources, failed_contexts
 
 
 def parse_key_value_pairs(pairs: list[str]) -> list[tuple[str, str]]:
@@ -216,32 +246,35 @@ def parse_key_value_pairs(pairs: list[str]) -> list[tuple[str, str]]:
     return result
 
 
-def apply_filters(resource: dict, filters: list[tuple[str, str]]) -> bool:
-    """Check if resource matches all filters."""
+def apply_filters(
+    resource: dict,
+    filters: list[tuple[str, str]],
+    labels: dict,
+    annotations: dict,
+) -> bool:
+    """Check if resource matches all filters.
+
+    A filter matches a top-level field (kind, name, namespace, context) or a
+    label or annotation with that key.
+    """
     for key, value in filters:
-        if key not in resource or resource[key] != value:
-            return False
+        if key in resource and resource[key] == value:
+            continue
+        if labels.get(key) == value or annotations.get(key) == value:
+            continue
+        return False
     return True
 
 
-def output_results(
-    resources: list[dict], output_format: str, filters: list[tuple[str, str]]
-) -> None:
+def output_results(resources: list[dict], output_format: str) -> None:
     """Output results in specified format."""
-    filtered_resources = [r for r in resources if apply_filters(r, filters)]
-
     if output_format == "matrix":
-        print(json.dumps({"include": filtered_resources}, indent=2))
+        print(json.dumps({"include": resources}, indent=2))
     elif output_format == "json":
-        print(json.dumps(filtered_resources, indent=2))
+        print(json.dumps(resources, indent=2))
 
 
 def main() -> int:
-    current_context = run_kubectl(["config", "current-context"])
-    if not current_context:
-        print("Error: No kubectl context available", file=sys.stderr)
-        return 1
-
     parser = argparse.ArgumentParser(
         description="Search Kubernetes resources by labels and annotations.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -258,7 +291,6 @@ Examples:
         "--contexts",
         "-c",
         nargs="*",
-        default=[current_context],
         help="Contexts to search ('all' for all contexts, default: current)",
     )
     parser.add_argument(
@@ -312,18 +344,32 @@ Examples:
 
     args = parser.parse_args()
 
-    contexts = get_contexts(args.contexts)
-    resources = get_resources(
+    contexts_to_search = args.contexts
+    if not contexts_to_search:
+        current_context = run_kubectl(["config", "current-context"])
+        if not current_context:
+            print("Error: No kubectl context available", file=sys.stderr)
+            return 1
+        contexts_to_search = [current_context]
+
+    contexts = get_contexts(contexts_to_search)
+    resources, failed_contexts = get_resources(
         contexts,
         args.search_type,
         args.keys or [],
         args.values or [],
         parse_key_value_pairs(args.key_value or []),
+        parse_key_value_pairs(args.filter or []),
         quiet=args.quiet,
     )
 
-    filters = parse_key_value_pairs(args.filter or [])
-    output_results(resources, args.output, filters)
+    output_results(resources, args.output)
+    if failed_contexts:
+        print(
+            f"Error: kubectl failed for context(s): {', '.join(failed_contexts)}",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

@@ -25,7 +25,7 @@ Options:
 Examples:
   $(basename "$0")              # Update all repos in current directory
   $(basename "$0") -v          # Update with verbose output
-  $(basename "$0") -d ~/git    # Update all repos in a directory recursively
+  $(basename "$0") -d ~/git    # Update all repos directly under a directory
 
 Note: This script will attempt to update the default branch of each repository.
 If you're on a feature branch, it will update the default branch and then
@@ -38,6 +38,7 @@ verbose=false
 force=false
 base_dir=$(pwd)
 errors=()
+skipped_count=0
 success_count=0
 total_repos=0
 
@@ -57,10 +58,10 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -d|--dir)
-      if [[ -d "$2" ]]; then
-        base_dir="$2"
+      if [[ -d "${2:-}" ]]; then
+        base_dir="$(cd "$2" && pwd -P)"
       else
-        echo "Error: Directory '$2' does not exist."
+        echo "Error: Directory '${2:-}' does not exist."
         exit 1
       fi
       shift 2
@@ -89,8 +90,11 @@ update_repo() {
 
   # Get current status
   cd "$dir" || return
-  local has_changes=$(git status --porcelain | wc -l)
-  local default_branch=$(git remote show origin 2>/dev/null | grep 'HEAD branch' | cut -d' ' -f5)
+  local has_changes=$(git status --porcelain --untracked-files=no | wc -l | tr -d ' ')
+  local default_branch=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')
+  if [[ -z "$default_branch" ]]; then
+    default_branch=$(git remote show origin 2>/dev/null | grep 'HEAD branch' | cut -d' ' -f5)
+  fi
   if [[ -z "$default_branch" ]]; then
     default_branch="main" # Fallback if we can't determine default branch
   fi
@@ -104,10 +108,22 @@ update_repo() {
   if [[ $has_changes -gt 0 ]]; then
     if [[ "$force" == true ]]; then
       echo "Stashing uncommitted changes..."
-      git stash push -m "Auto-stashed by git-update-branches" && stashed=true
+      local stash_ref
+      stash_ref=$(git rev-parse -q --verify 'refs/stash' 2>/dev/null || true)
+      if git stash push -m "Auto-stashed by git-update-branches" >/dev/null &&
+        [[ -n "$(git stash list --format='%H' | head -n 1)" ]]; then
+        local new_stash_ref
+        new_stash_ref=$(git rev-parse -q --verify 'refs/stash' 2>/dev/null || true)
+        if [[ "$new_stash_ref" != "$stash_ref" ]]; then
+          stashed=true
+        fi
+      else
+        errors+=("$dir_name: Failed to stash uncommitted changes")
+      fi
     else
       echo "Skipping $dir_name (has uncommitted changes). Use -f to force update."
-      errors+=("$dir_name: Has uncommitted changes")
+      skipped_count=$((skipped_count + 1))
+      cd "$base_dir" || exit 1
       return
     fi
   fi
@@ -147,7 +163,7 @@ update_repo() {
   # Pop stashed changes if needed
   if [[ "$stashed" == true ]]; then
     echo "Restoring stashed changes..."
-    git stash pop || errors+=("$dir_name: Failed to restore stashed changes")
+    git stash pop -q || errors+=("$dir_name: Failed to restore stashed changes")
   fi
 
   # Return to base directory
@@ -170,6 +186,7 @@ echo ""
 echo "=== Summary ==="
 echo "Total repositories processed: $total_repos"
 echo "Successfully updated: $success_count"
+echo "Skipped: $skipped_count"
 
 # Print errors if any
 if [[ ${#errors[@]} -ne 0 ]]; then

@@ -1,6 +1,6 @@
 # sort-yaml-key
 
-Sort a YAML list by a specified key. Reorders each block so the sort key appears first in every item.
+Sort YAML lists by a specified key. Reorders each block so the sort key appears first in every item. Every list in a mapping is sorted.
 
 ## Usage
 

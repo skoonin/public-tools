@@ -84,7 +84,9 @@ def get_pr_data(start_date, end_date):
         ]
 
         # Execute command and parse JSON output
-        result = json.loads(subprocess.check_output(gh_command).decode("utf-8"))
+        result = json.loads(
+            subprocess.check_output(gh_command, timeout=60).decode("utf-8")
+        )
         all_prs.extend(result)
 
         current_date = next_date
@@ -99,7 +101,7 @@ def get_pr_by_sha(sha):
         "pr",
         "list",
         "--state",
-        "all",
+        "merged",
         "--search",
         f"{sha}",
         "--json",
@@ -107,8 +109,13 @@ def get_pr_by_sha(sha):
         "--limit",
         "1",
     ]
-    result = json.loads(subprocess.check_output(gh_command).decode("utf-8"))
-    return (result[0], sha) if result else (None, sha)
+    result = json.loads(subprocess.check_output(gh_command, timeout=60).decode("utf-8"))
+    if not result:
+        return (None, sha)
+    pr = result[0]
+    if not pr.get("mergeCommit") or not pr.get("mergedAt"):
+        return (None, sha)
+    return (pr, sha)
 
 
 def get_repo():
@@ -123,7 +130,9 @@ def get_commits_in_date_range(repo, start_date, end_date, branch_name):
     end_date_obj = datetime.strptime(end_date, "%Y-%m-%dT%H:%M:%SZ")
     commits = []
 
-    for commit in repo.iter_commits(branch_name):
+    for commit in repo.iter_commits(
+        branch_name, since=start_date_obj, until=end_date_obj
+    ):
         commit_date = datetime.fromtimestamp(commit.committed_date)
         if start_date_obj <= commit_date <= end_date_obj:
             commits.append(commit)
@@ -147,11 +156,21 @@ def process_commit(commit):
     }
 
 
-def get_direct_main_commits(start_date, end_date):
-    """Get direct commits to the main branch within a date range."""
+def get_direct_main_commits(start_date, end_date, default_branch=None):
+    """Get direct commits to the default branch within a date range."""
     repo = get_repo()
-    default_branch = repo.active_branch.name
-    commits = get_commits_in_date_range(repo, start_date, end_date, default_branch)
+    branch = default_branch or repo.active_branch.name
+    # Prefer the remote-tracking ref so a stale or missing local branch does not
+    # hide direct commits.
+    remote_names = {remote.name for remote in repo.remotes}
+    remote_refs = (
+        {ref.name for ref in repo.remote("origin").refs}
+        if "origin" in remote_names
+        else set()
+    )
+    if f"origin/{branch}" in remote_refs:
+        branch = f"origin/{branch}"
+    commits = get_commits_in_date_range(repo, start_date, end_date, branch)
     direct_commits = filter_direct_commits(commits)
     return [process_commit(commit) for commit in direct_commits]
 
@@ -168,11 +187,12 @@ def process_commit_message(message):
 
 def extract_pr_details(pr):
     """Extract details from a PR."""
+    merge_commit = pr.get("mergeCommit") or {}
     return {
         "number": pr["number"],
         "merged_at": pr["mergedAt"],
-        "merge_commit_sha": pr["mergeCommit"]["oid"],
-        "author": pr["author"]["login"],
+        "merge_commit_sha": merge_commit.get("oid", ""),
+        "author": (pr.get("author") or {}).get("login", ""),
         "title": pr["title"],
         "body": pr.get("body", ""),
         "branch_name": pr["headRefName"],
@@ -314,7 +334,7 @@ def get_commit_data(sha, default_branch):
         "--jq",
         "{sha: .sha, author: .commit.author.name, date: .commit.author.date, message: .commit.message}",
     ]
-    result = json.loads(subprocess.check_output(gh_command).decode("utf-8"))
+    result = json.loads(subprocess.check_output(gh_command, timeout=60).decode("utf-8"))
     result["branch"] = default_branch  # Assume commit was made to the default branch
     return result
 
@@ -348,7 +368,12 @@ def parse_arguments():
         ),
     )
 
-    parser.add_argument("run", help="Required to execute the script")
+    parser.add_argument(
+        "run",
+        nargs="?",
+        default=None,
+        help="Optional legacy positional; ignored.",
+    )
     parser.add_argument(
         "-o",
         "--output",
@@ -418,7 +443,7 @@ def get_default_branch():
         "-q",
         ".defaultBranchRef.name",
     ]
-    return subprocess.check_output(gh_command).decode("utf-8").strip()
+    return subprocess.check_output(gh_command, timeout=60).decode("utf-8").strip()
 
 
 def fetch_prs_and_commits(args, default_branch):
@@ -447,7 +472,7 @@ def fetch_prs_and_commits(args, default_branch):
         prs = [(pr, None) for pr in get_pr_data(start_date, end_date)]
 
     if not args.sha and not args.file:
-        direct_commits = get_direct_main_commits(start_date, end_date)
+        direct_commits = get_direct_main_commits(start_date, end_date, default_branch)
         for commit in direct_commits:
             prs.append((None, commit["sha"]))
 

@@ -134,21 +134,32 @@ EOF
 }
 
 # Parse arguments
+require_arg() {
+    if [[ $# -lt 2 ]]; then
+        echo "Option $1 requires a value. Use -h for help." >&2
+        exit 1
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case $1 in
         -c|--context)
+            require_arg "$@"
             CONTEXT="$2"
             shift 2
             ;;
         -cx|--exclude-context)
+            require_arg "$@"
             EXCLUDE_CONTEXT="$2"
             shift 2
             ;;
         -n|--namespace)
+            require_arg "$@"
             NAMESPACE="$2"
             shift 2
             ;;
         -N|--exclude-namespace)
+            require_arg "$@"
             EXCLUDE_NAMESPACE="$2"
             shift 2
             ;;
@@ -157,27 +168,33 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -d|--deployment)
+            require_arg "$@"
             DEPLOYMENT="$2"
             shift 2
             ;;
         -p|--pod)
+            require_arg "$@"
             POD_PATTERN="$2"
             shift 2
             ;;
         -l|--label)
+            require_arg "$@"
             LABEL_SELECTOR="$2"
             shift 2
             ;;
         -x|--container)
+            require_arg "$@"
             CONTAINER="$2"
             ALL_CONTAINERS=false
             shift 2
             ;;
         -i|--include)
+            require_arg "$@"
             INCLUDE_PATTERN="$2"
             shift 2
             ;;
         -e|--exclude)
+            require_arg "$@"
             EXCLUDE_PATTERN="$2"
             shift 2
             ;;
@@ -191,10 +208,12 @@ while [[ $# -gt 0 ]]; do
             fi
             ;;
         -s|--since)
+            require_arg "$@"
             SINCE="$2"
             shift 2
             ;;
         -t|--tail)
+            require_arg "$@"
             TAIL_LINES="$2"
             shift 2
             ;;
@@ -246,18 +265,49 @@ if [[ -n "$CONTEXT" ]]; then
     CTX_FLAG="--context=$CONTEXT"
 fi
 
-# Build namespace flag
+# Namespace flag for pod listing. kubectl logs takes a namespace, not --all-namespaces,
+# so under -A pods are listed as namespace/name and logs get a per-pod -n.
 NS_FLAG=""
+POD_JSONPATH='{.items[*].metadata.name}'
 if [[ "$ALL_NAMESPACES" == true ]]; then
     NS_FLAG="--all-namespaces"
+    POD_JSONPATH='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{" "}{end}'
 elif [[ -n "$NAMESPACE" ]]; then
     NS_FLAG="-n $NAMESPACE"
+fi
+
+LOGS_NS_FLAG=""
+if [[ "$ALL_NAMESPACES" != true ]]; then
+    LOGS_NS_FLAG="$NS_FLAG"
 fi
 
 # Build label selector flag
 LABEL_FLAG=""
 if [[ -n "$LABEL_SELECTOR" ]]; then
     LABEL_FLAG="-l $LABEL_SELECTOR"
+fi
+
+# Refuse to run when the selected or current context matches EXCLUDE_CONTEXT.
+if [[ -n "$EXCLUDE_CONTEXT" ]]; then
+    active_context="$CONTEXT"
+    if [[ -z "$active_context" ]]; then
+        active_context=$(kubectl config current-context 2>/dev/null || true)
+    fi
+    if [[ -n "$active_context" ]] && echo "$active_context" | grep -Eq "$EXCLUDE_CONTEXT"; then
+        echo -e "${YELLOW}Context '$active_context' excluded by pattern '$EXCLUDE_CONTEXT'${NC}" >&2
+        exit 1
+    fi
+fi
+
+if [[ -n "$EXCLUDE_NAMESPACE" ]]; then
+    active_namespace="$NAMESPACE"
+    if [[ -z "$active_namespace" && "$ALL_NAMESPACES" != true ]]; then
+        active_namespace=$(kubectl config view --minify --output 'jsonpath={..namespace}' 2>/dev/null || true)
+    fi
+    if [[ -n "$active_namespace" ]] && echo "$active_namespace" | grep -Eq "$EXCLUDE_NAMESPACE"; then
+        echo -e "${YELLOW}Namespace '$active_namespace' excluded by pattern '$EXCLUDE_NAMESPACE'${NC}" >&2
+        exit 1
+    fi
 fi
 
 # Check Kubernetes connectivity
@@ -278,15 +328,26 @@ check_kubernetes() {
 
 check_kubernetes
 
+# Keep pods whose name matches POD_PATTERN. Under -A entries are namespace/name,
+# so the pattern is matched against the name part only. The pattern goes through
+# ENVIRON because awk -v would turn \. into a plain dot.
+filter_pod_names() {
+    tr ' ' '\n' | POD_PATTERN="$POD_PATTERN" awk 'NF {
+        name = $0
+        sub(/^[^\/]*\//, "", name)
+        if (name ~ ENVIRON["POD_PATTERN"]) print
+    }'
+}
+
 # Get pods based on deployment, label, or pod pattern
 get_pods() {
     local pods=""
-    local kubectl_base="kubectl $CTX_FLAG $NS_FLAG"
+    local kubectl_base="kubectl $CTX_FLAG"
 
     if [[ -n "$DEPLOYMENT" ]]; then
         # Get pods from deployment(s) matching pattern
         local deployments
-        deployments=$($kubectl_base get deployments -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\n' | grep -E "$DEPLOYMENT" || true)
+        deployments=$($kubectl_base get deployments $NS_FLAG -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\n' | grep -E "$DEPLOYMENT" || true)
 
         if [[ -z "$deployments" ]]; then
             echo -e "${YELLOW}No deployments matching '$DEPLOYMENT' found${NC}" >&2
@@ -295,28 +356,32 @@ get_pods() {
 
         for dep in $deployments; do
             local dep_pods
-            dep_pods=$($kubectl_base get pods -l "app=$dep" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || \
-                       $kubectl_base get pods -l "app.kubernetes.io/name=$dep" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || \
-                       $kubectl_base get pods --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\n' | grep -E "^$dep" || true)
+            dep_pods=$($kubectl_base get pods $NS_FLAG -l "app=$dep" -o jsonpath="$POD_JSONPATH" 2>/dev/null || true)
+            if [[ -z "$dep_pods" ]]; then
+                dep_pods=$($kubectl_base get pods $NS_FLAG -l "app.kubernetes.io/name=$dep" -o jsonpath="$POD_JSONPATH" 2>/dev/null || true)
+            fi
+            if [[ -z "$dep_pods" ]]; then
+                dep_pods=$($kubectl_base get pods $NS_FLAG --field-selector=status.phase=Running -o jsonpath="$POD_JSONPATH" 2>/dev/null | tr ' ' '\n' | grep -E "(^|/)$dep" || true)
+            fi
             pods="$pods $dep_pods"
         done
     elif [[ -n "$LABEL_SELECTOR" ]]; then
         # Get pods by label selector
-        pods=$($kubectl_base get pods $LABEL_FLAG -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)
+        pods=$($kubectl_base get pods $NS_FLAG $LABEL_FLAG -o jsonpath="$POD_JSONPATH" 2>/dev/null || true)
     elif [[ -n "$POD_PATTERN" ]]; then
         # Get pods matching pattern
-        pods=$($kubectl_base get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\n' | grep -E "$POD_PATTERN" || true)
+        pods=$($kubectl_base get pods $NS_FLAG -o jsonpath="$POD_JSONPATH" 2>/dev/null | filter_pod_names || true)
     else
         # Get all pods
-        pods=$($kubectl_base get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)
+        pods=$($kubectl_base get pods $NS_FLAG -o jsonpath="$POD_JSONPATH" 2>/dev/null)
     fi
 
     # Filter by pod pattern if label selector was used
     if [[ -n "$LABEL_SELECTOR" && -n "$POD_PATTERN" ]]; then
-        pods=$(echo "$pods" | tr ' ' '\n' | grep -E "$POD_PATTERN" || true)
+        pods=$(echo "$pods" | filter_pod_names || true)
     fi
 
-    echo "$pods" | tr ' ' '\n' | grep -v '^$' | sort -u
+    echo "$pods" | tr ' ' '\n' | grep -v '^$' | sort -u || true
 }
 
 # Build kubectl logs command arguments
@@ -387,37 +452,68 @@ format_line() {
     esac
 }
 
-# Stream logs from a single pod
+# Stream logs from a single pod. Under -A, pods arrive as namespace/name.
 stream_pod_logs() {
     local pod="$1"
     local log_args="$2"
-    local kubectl_cmd="kubectl $CTX_FLAG $NS_FLAG logs $pod $log_args"
-
-    if [[ -n "$INCLUDE_PATTERN" && -n "$EXCLUDE_PATTERN" ]]; then
-        $kubectl_cmd 2>/dev/null | \
-            grep -iE --line-buffered "$INCLUDE_PATTERN" | \
-            grep -viE --line-buffered "$EXCLUDE_PATTERN" | \
-            while IFS= read -r line; do
-                format_line "$pod" "$line"
-            done
-    elif [[ -n "$INCLUDE_PATTERN" ]]; then
-        $kubectl_cmd 2>/dev/null | \
-            grep -iE --line-buffered "$INCLUDE_PATTERN" | \
-            while IFS= read -r line; do
-                format_line "$pod" "$line"
-            done
-    elif [[ -n "$EXCLUDE_PATTERN" ]]; then
-        $kubectl_cmd 2>/dev/null | \
-            grep -viE --line-buffered "$EXCLUDE_PATTERN" | \
-            while IFS= read -r line; do
-                format_line "$pod" "$line"
-            done
-    else
-        $kubectl_cmd 2>/dev/null | \
-            while IFS= read -r line; do
-                format_line "$pod" "$line"
-            done
+    local pod_name="$pod"
+    local ns_flag="$LOGS_NS_FLAG"
+    if [[ "$pod" == */* ]]; then
+        ns_flag="-n ${pod%%/*}"
+        pod_name="${pod#*/}"
     fi
+    local kubectl_cmd="kubectl $CTX_FLAG $ns_flag logs $pod_name $log_args"
+    local rc=0
+    local err_file
+    err_file=$(mktemp)
+
+    # When only the first container is wanted and no name was given, resolve it.
+    if [[ "$ALL_CONTAINERS" == false && -z "$CONTAINER" ]]; then
+        local first_container
+        first_container=$(kubectl $CTX_FLAG $ns_flag get pod "$pod_name" -o jsonpath='{.spec.containers[0].name}' 2>/dev/null || true)
+        if [[ -n "$first_container" ]]; then
+            kubectl_cmd="$kubectl_cmd -c $first_container"
+        fi
+    fi
+
+    # grep exits 1 when a filter matches nothing. Only the kubectl status matters.
+    set +e
+    if [[ -n "$INCLUDE_PATTERN" && -n "$EXCLUDE_PATTERN" ]]; then
+        $kubectl_cmd 2>"$err_file" | \
+            grep -iE --line-buffered "$INCLUDE_PATTERN" | \
+            grep -viE --line-buffered "$EXCLUDE_PATTERN" | \
+            while IFS= read -r line; do
+                format_line "$pod" "$line"
+            done
+        rc=${PIPESTATUS[0]}
+    elif [[ -n "$INCLUDE_PATTERN" ]]; then
+        $kubectl_cmd 2>"$err_file" | \
+            grep -iE --line-buffered "$INCLUDE_PATTERN" | \
+            while IFS= read -r line; do
+                format_line "$pod" "$line"
+            done
+        rc=${PIPESTATUS[0]}
+    elif [[ -n "$EXCLUDE_PATTERN" ]]; then
+        $kubectl_cmd 2>"$err_file" | \
+            grep -viE --line-buffered "$EXCLUDE_PATTERN" | \
+            while IFS= read -r line; do
+                format_line "$pod" "$line"
+            done
+        rc=${PIPESTATUS[0]}
+    else
+        $kubectl_cmd 2>"$err_file" | \
+            while IFS= read -r line; do
+                format_line "$pod" "$line"
+            done
+        rc=${PIPESTATUS[0]}
+    fi
+    set -e
+    if [[ $rc -ne 0 ]]; then
+        [[ -s "$err_file" ]] && cat "$err_file" >&2
+        echo -e "${RED}Error: kubectl logs failed for pod $pod (exit $rc)${NC}" >&2
+    fi
+    rm -f "$err_file"
+    return "$rc"
 }
 
 # Main
@@ -474,12 +570,22 @@ main() {
 
         # Wait for all background processes and handle Ctrl+C
         trap 'kill ${pids[@]} 2>/dev/null; exit 0' INT TERM
-        wait "${pids[@]}" 2>/dev/null || true
+        local failed=0
+        for pid in "${pids[@]}"; do
+            if ! wait "$pid" 2>/dev/null; then
+                failed=1
+            fi
+        done
+        return "$failed"
     else
         # Non-follow mode: get logs sequentially
+        local failed=0
         for pod in $pods; do
-            stream_pod_logs "$pod" "$log_args"
+            if ! stream_pod_logs "$pod" "$log_args"; then
+                failed=1
+            fi
         done
+        return "$failed"
     fi
 }
 

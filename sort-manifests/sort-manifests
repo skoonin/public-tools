@@ -4,9 +4,8 @@
 # dependencies = ["PyYAML==6.0.5"]
 # ///
 
-import sys
+import argparse
 import os
-
 import yaml
 
 
@@ -19,7 +18,12 @@ def sort_manifests(file):
 
     # Default '' in get() prevents KeyErrors on manifests missing kind or name fields.
     manifests.sort(
-        key=lambda doc: (doc.get("kind", ""), doc.get("metadata", {}).get("name", ""))
+        key=lambda doc: (
+            doc.get("kind", "") if isinstance(doc, dict) else "",
+            (doc.get("metadata") or {}).get("name", "")
+            if isinstance(doc, dict) and isinstance(doc.get("metadata"), dict)
+            else "",
+        )
     )
 
     # Open a new file for writing. The new file's name is the old file's name with '-sorted' appended before the extension.
@@ -29,19 +33,19 @@ def sort_manifests(file):
 
 
 def main():
-    # Check if any arguments were provided
-    if len(sys.argv) < 2:
-        print("Usage: sort-manifests file1.yaml [file2.yaml ...]")
-        print(
-            "Sorts Kubernetes manifests within each given file by kind and metadata.name."
-        )
-        print(
-            "Outputs the sorted manifests to new files with '-sorted' added to the names."
-        )
-        return
+    parser = argparse.ArgumentParser(
+        description="Sort Kubernetes manifests within each given file by kind and metadata.name.",
+    )
+    parser.add_argument(
+        "files",
+        nargs="+",
+        metavar="FILE",
+        help="One or more YAML manifest files to sort; output is written with a '-sorted' suffix.",
+    )
+    args = parser.parse_args()
 
     # Loop over all file names provided as arguments
-    for file in sys.argv[1:]:
+    for file in args.files:
         sort_manifests(file)
 
 

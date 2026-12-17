@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ $# -eq 1 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+  cat <<EOF
+Usage: $(basename "$0") <RUN_URL>
+
+Force-cancel a GitHub Actions workflow run by URL.
+
+Example:
+  $(basename "$0") https://github.com/OWNER/REPO/actions/runs/12345678
+EOF
+  exit 0
+fi
+
 if [[ $# -ne 1 ]]; then
   echo "Usage: $0 https://github.com/OWNER/REPO/actions/runs/<run_id>"
   exit 1

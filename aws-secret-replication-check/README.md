@@ -5,7 +5,7 @@ Check replication status of AWS Secrets Manager secrets across regions. Displays
 ## Usage
 
 ```
-aws-secret-replication-check check-replication -r REGION -p PROFILE
+aws-secret-replication-check -r REGION -p PROFILE
 ```
 
 ## Options
@@ -18,7 +18,7 @@ aws-secret-replication-check check-replication -r REGION -p PROFILE
 ## Example
 
 ```bash
-aws-secret-replication-check check-replication -r us-east-2 -p my-aws-profile
+aws-secret-replication-check -r us-east-2 -p my-aws-profile
 ```
 
 ## Output
@@ -29,4 +29,4 @@ Tabular output showing secret name and replication status for each secret in the
 
 - AWS CLI configured with appropriate credentials
 - `boto3`, `typer`, `tabulate` Python packages (installed on first run by `pipx run`)
-- IAM permission: `secretsmanager:ListSecrets`
+- IAM permissions: `secretsmanager:ListSecrets` and `secretsmanager:DescribeSecret`

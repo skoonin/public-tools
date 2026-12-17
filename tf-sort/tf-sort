@@ -108,132 +108,235 @@ else
     AWK_CMD="awk"
 fi
 
+# Build the file list in bash so awk never builds shell commands from paths
+FILES=()
+had_error=false
+for arg in "${ARGS[@]}"; do
+    if [[ -d "$arg" ]]; then
+        while IFS= read -r -d '' file; do
+            FILES+=("$file")
+        done < <(find "$arg" \( -name "*.tf" -o -name "*.tofu" \) -type f -print0)
+    elif [[ -f "$arg" ]]; then
+        FILES+=("$arg")
+    else
+        echo "Error: $arg is not a valid file or directory" >&2
+        had_error=true
+    fi
+done
+
 # Dry run mode - just list files
 if $DRY_RUN; then
     echo "Dry run - would process these files:"
-    for arg in "${ARGS[@]}"; do
-        if [[ -d "$arg" ]]; then
-            find "$arg" \( -name "*.tf" -o -name "*.tofu" \) -type f
-        elif [[ -f "$arg" ]]; then
-            if [[ "$arg" == *.tf || "$arg" == *.tofu ]]; then
-                echo "$arg"
-            else
-                echo "Skipping (not .tf or .tofu): $arg" >&2
-            fi
+    for file in ${FILES[@]+"${FILES[@]}"}; do
+        if [[ "$file" == *.tf || "$file" == *.tofu ]]; then
+            echo "$file"
         else
-            echo "Not found: $arg" >&2
+            echo "Skipping (not .tf or .tofu): $file" >&2
         fi
     done
+    if $had_error; then
+        exit 1
+    fi
     exit 0
 fi
 
-# Execute the AWK script
+# Back up each file byte-for-byte before awk rewrites it
+TO_SORT=()
+for file in ${FILES[@]+"${FILES[@]}"}; do
+    if [[ "$file" != *.tf && "$file" != *.tofu ]]; then
+        echo "Skipping non-Terraform/OpenTofu file: $file" >&2
+        continue
+    fi
+    if [[ ! -s "$file" ]]; then
+        echo "Skipping empty file: $file" >&2
+        continue
+    fi
+    backup="$file.bak"
+    backup_number=0
+    while [[ -e "$backup" ]]; do
+        backup_number=$((backup_number + 1))
+        backup=$(printf '%s.bak-%02d' "$file" "$backup_number")
+    done
+    cp -p -- "$file" "$backup"
+    echo "Created backup: $backup" >&2
+    TO_SORT+=("$file")
+done
+
+if [[ ${#TO_SORT[@]} -gt 0 ]]; then
 $AWK_CMD '
-# Parameters after filename are locals. Globals here would leak state between
-# files and clobber the ARGV loop index i in BEGIN.
-function process_file(filename,   i, line, item, content, lines, arr, res,
-                      backup_file, backup_number, resource_type, resource_subtype,
-                      resource_name, resource_ident, block_counter, new_arr, output) {
-    if (filename !~ /\.(tf|tofu)$/) {
-        print "Skipping non-Terraform/OpenTofu file: " filename > "/dev/stderr"
-        return
+# Lines are appended to the current block until the next top-level block opener,
+# so braces inside strings never end a block early. Heredoc bodies are copied
+# as-is and never checked for openers.
+function block_type(line,   fields) {
+    # Openers count only at column 0, so nested blocks (data inside check) and
+    # indented HCL stay with their parent block.
+    if (line ~ /^[[:space:]]/) return ""
+    if (line ~ /^language[[:space:]]+[{]/) return "language"
+    if (line ~ /^(import|locals|moved|removed|terraform)[[:space:]]+[{]/) {
+        split(line, fields, /[[:space:]]+/)
+        return fields[1]
     }
-
-    # Create a backup of the original file
-    backup_file = filename ".bak"
-    backup_number = 0
-    while (system("test -f " backup_file) == 0) {
-        backup_number++
-        backup_file = sprintf("%s.bak-%02d", filename, backup_number)
+    if (line ~ /^(action|data|ephemeral|resource)[[:space:]]+("?[[:alnum:]_-]+"?[[:space:]]+){2}[{]/) {
+        split(line, fields, /[[:space:]]+/)
+        return fields[1] "|" fields[2] "|" fields[3]
     }
-    system("cp " filename " " backup_file)
-    print "Created backup: " backup_file > "/dev/stderr"
+    if (line ~ /^(check|module|output|provider|variable)[[:space:]]+"?[[:alnum:]_-]+"?[[:space:]]+[{]/) {
+        split(line, fields, /[[:space:]]+/)
+        return fields[1] "|" fields[2]
+    }
+    return ""
+}
 
-    # Read the file content
-    content = ""
+function strip_blank_edges(text) {
+    sub(/^\n+/, "", text)
+    sub(/\n+$/, "", text)
+    return text
+}
+
+function remove_tail(text, tail) {
+    if (text == tail) return ""
+    return substr(text, 1, length(text) - length(tail) - 1)
+}
+
+# True when text holds a # or // comment start outside a double-quoted string
+function has_trailing_comment(text,   position, character, in_string) {
+    in_string = 0
+    for (position = 1; position <= length(text); position++) {
+        character = substr(text, position, 1)
+        if (in_string) {
+            if (character == "\\") position++
+            else if (character == "\"") in_string = 0
+        } else if (character == "\"") {
+            in_string = 1
+        } else if (character == "#" || substr(text, position, 2) == "//") {
+            return 1
+        }
+    }
+    return 0
+}
+
+# Return the heredoc end marker opened on this line, or "" if none. The << must
+# start the line or follow =, (, [, a comma, a colon, ? or > (which covers =>),
+# and must not sit inside a trailing # or // comment. HCL identifiers may
+# contain dashes.
+function heredoc_marker(line,   marker, opener_position) {
+    if (!match(line, /(^|[=(\[,:?>])[[:space:]]*<<-?[A-Za-z_][A-Za-z0-9_-]*$/)) return ""
+    marker = substr(line, RSTART, RLENGTH)
+    opener_position = RSTART + index(marker, "<<") - 1
+    if (has_trailing_comment(substr(line, 1, opener_position - 1))) return ""
+    sub(/^.*<<-?/, "", marker)
+    return marker
+}
+
+# Parameters after filename are locals, so no state leaks between files.
+function process_file(filename,   line, ident, current, counter, header, header_started,
+                      code, prefix, tail, in_block_comment, starts_block_comment,
+                      is_comment, sort_index, sorted_keys, sorted_count, position,
+                      out, block_text, heredoc_end, trimmed) {
+    split("", code)
+    split("", prefix)
+    header = ""
+    header_started = 0
+    current = ""
+    tail = ""
+    in_block_comment = 0
+    heredoc_end = ""
+    counter = 0
+
     while ((getline line < filename) > 0) {
-        content = content line "\n"
+        if (heredoc_end != "") {
+            # Heredoc content is data, so keep it as-is apart from a CRLF ending,
+            # which every other line also loses
+            sub(/\r$/, "", line)
+            if (current == "") {
+                header = header_started ? header "\n" line : line
+                header_started = 1
+            } else {
+                code[current] = code[current] "\n" line
+            }
+            trimmed = line
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
+            if (trimmed == heredoc_end) heredoc_end = ""
+            tail = ""
+            continue
+        }
+
+        sub(/[[:space:]]+$/, "", line)
+
+        ident = in_block_comment ? "" : block_type(line)
+        if (ident != "") {
+            if (ident !~ /\|/) ident = ident "|" sprintf("%06d", counter)
+            counter++
+            # Comment lines directly above an opener belong to that block
+            if (tail != "") {
+                if (current == "") header = remove_tail(header, tail)
+                else code[current] = remove_tail(code[current], tail)
+            }
+            if (ident in code) {
+                code[ident] = strip_blank_edges(code[ident]) "\n\n" (tail == "" ? line : tail "\n" line)
+            } else {
+                prefix[ident] = tail
+                code[ident] = line
+            }
+            current = ident
+            tail = ""
+            heredoc_end = heredoc_marker(line)
+            continue
+        }
+
+        if (current == "") {
+            header = header_started ? header "\n" line : line
+            header_started = 1
+        } else {
+            code[current] = code[current] "\n" line
+        }
+
+        starts_block_comment = !in_block_comment && line ~ /^[[:space:]]*\/\*/
+        is_comment = in_block_comment || starts_block_comment || line ~ /^[[:space:]]*(#|\/\/)/
+        if (in_block_comment) {
+            if (line ~ /\*\//) in_block_comment = 0
+        } else if (starts_block_comment && line !~ /\*\//) {
+            in_block_comment = 1
+        }
+        if (is_comment) tail = tail == "" ? line : tail "\n" line
+        else tail = ""
+        if (!is_comment) heredoc_end = heredoc_marker(line)
     }
     close(filename)
 
-    # Process the content
-    split("", arr)
-    split("", res)
-    resource_type = ""
-    block_counter = 0
-
-    split(content, lines, "\n")
-    for (i in lines) {
-        $0 = lines[i]
-
-        # Skip blank lines at the beginning of file
-        if (!resource_type && length($0) == 0) continue
-
-        switch ($0) {
-            # language is top-level only; anchored so a nested block of that name stays in place
-            case /^language[[:space:]]+{/:
-            case /^[[:space:]]*(import|locals|moved|removed|terraform)[[:space:]]+{/:
-                resource_type = $1
-                resource_ident = resource_type "|" block_counter++
-                break
-            case /^[[:space:]]*(action|data|ephemeral|resource)[[:space:]]+("?[[:alnum:]_-]+"?[[:space:]]+){2}{/:
-                resource_type = $1
-                resource_subtype = $2
-                resource_name = $3
-                resource_ident = resource_type "|" resource_subtype "|" resource_name
-                break
-            case /^[[:space:]]*(check|module|output|provider|variable)[[:space:]]+"?[[:alnum:]_-]+"?[[:space:]]+{/:
-                resource_type = $1
-                resource_name = $2
-                resource_ident = resource_type "|" resource_name
-                break
-        }
-        arr[resource_ident] = arr[resource_ident] ? arr[resource_ident] RS $0 : $0
+    split("", sort_index)
+    position = 0
+    for (ident in code) {
+        sort_index[code[ident] "\x01" sprintf("%06d", position++)] = ident
     }
-
     IGNORECASE = 1
-    asort(arr)
+    sorted_count = asorti(sort_index, sorted_keys)
+    IGNORECASE = 0
 
-    for (item in arr) {
-        split(arr[item], new_arr, RS)
-
-        while (length(new_arr[length(new_arr)]) == 0) delete new_arr[length(new_arr)]
-
-        new_arr[length(new_arr)+1] = RS
-
-        for (line in new_arr) {
-            gsub(/[[:space:]]+$/, "", new_arr[line])
-            res[length(res)+1] = new_arr[line]
-        }
+    out = ""
+    header = strip_blank_edges(header)
+    if (header != "") out = header "\n"
+    for (position = 1; position <= sorted_count; position++) {
+        ident = sort_index[sorted_keys[position]]
+        block_text = strip_blank_edges(code[ident])
+        if (prefix[ident] != "") block_text = prefix[ident] "\n" block_text
+        out = (out == "" ? "" : out "\n") block_text "\n"
     }
 
-    while (length(res[1]) == 0) delete res[1]
-    while (length(res[length(res)]) == 0) delete res[length(res)]
-
-    # Write the processed content back to the file
-    output = ""
-    for (line in res) {
-        output = output res[line] "\n"
-    }
-    print output > filename
+    printf "%s", out > filename
     close(filename)
 
     print "Sorted: " filename > "/dev/stderr"
 }
 
 BEGIN {
-    for (i = 1; i < ARGC; i++) {
-        if (system("test -d " ARGV[i]) == 0) {
-            cmd = "find " ARGV[i] " \\( -name \"*.tf\" -o -name \"*.tofu\" \\) -type f"
-            while ((cmd | getline file) > 0) {
-                process_file(file)
-            }
-            close(cmd)
-        } else if (system("test -f " ARGV[i]) == 0) {
-            process_file(ARGV[i])
-        } else {
-            print "Error: " ARGV[i] " is not a valid file or directory" > "/dev/stderr"
-        }
+    for (arg_index = 1; arg_index < ARGC; arg_index++) {
+        process_file(ARGV[arg_index])
     }
 }
-' "${ARGS[@]}"
+' "${TO_SORT[@]}"
+fi
+
+if $had_error; then
+    exit 1
+fi

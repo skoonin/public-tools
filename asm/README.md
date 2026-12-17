@@ -26,8 +26,8 @@ asm <command> [options]
 | `-p, --profile` | AWS profile |
 | `--region` | AWS region |
 | `-v, --value KEY=VAL` | Key=value pair (repeatable) |
-| `-f, --file PATH` | Import value from file |
-| `-b, --binary` | Treat file content as binary (base64-encode) |
+| `-f, --file PATH` | Import value from file (repeatable) |
+| `-b, --binary KEY=VAL` | Inline value base64-encoded on write (repeatable) |
 | `-C, --tls-crt PATH` | TLS certificate file |
 | `-K, --tls-key PATH` | TLS private key file |
 | `--no-key` | Store raw TLS content without key wrapper |

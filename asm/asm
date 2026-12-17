@@ -15,25 +15,43 @@ import boto3
 from botocore.exceptions import ClientError
 
 
+def add_aws_options(parser: argparse.ArgumentParser) -> None:
+    """Allow -p/--profile and --region after a subcommand as well as before it."""
+    parser.add_argument(
+        "-p",
+        "--profile",
+        default=argparse.SUPPRESS,
+        help="AWS profile to use (default: $AWS_PROFILE or boto3 default).",
+    )
+    parser.add_argument(
+        "--region",
+        default=argparse.SUPPRESS,
+        help="AWS region. If not specified, uses your AWS configuration.",
+    )
+
+
 def add_secret_input_options(parser: argparse.ArgumentParser) -> None:
     """Add secret input options to a parser (used by create and update)."""
     parser.add_argument(
         "-v",
         "--value",
         nargs="*",
-        help='Secret string(s) in "key=value" format.',
+        action="append",
+        help='Secret string(s) in "key=value" format. May be repeated.',
     )
     parser.add_argument(
         "-f",
         "--file",
         nargs="*",
-        help="Secret file(s) to import. Key will be the basename of the file.",
+        action="append",
+        help="Secret file(s) to import. Key will be the basename of the file. May be repeated.",
     )
     parser.add_argument(
         "-b",
         "--binary",
         nargs="*",
-        help='Binary secret(s) in "key=value" format.',
+        action="append",
+        help='Binary value(s) in "key=value" format, base64-encoded on write. May be repeated.',
     )
     parser.add_argument(
         "-C",
@@ -73,6 +91,7 @@ def parse_args() -> argparse.Namespace:
 
     # get subcommand
     get_parser = subparsers.add_parser("get", help="Get a secret value")
+    add_aws_options(get_parser)
     get_parser.add_argument("name", help="Name or ARN of the secret")
     get_parser.add_argument(
         "-a",
@@ -83,6 +102,7 @@ def parse_args() -> argparse.Namespace:
 
     # create subcommand
     create_parser = subparsers.add_parser("create", help="Create a new secret")
+    add_aws_options(create_parser)
     create_parser.add_argument("name", help="Name for the new secret")
     create_parser.add_argument(
         "-D",
@@ -98,7 +118,8 @@ def parse_args() -> argparse.Namespace:
         "-t",
         "--tags",
         nargs="*",
-        help='Tags in "key=value" format',
+        action="append",
+        help='Tags in "key=value" format. May be repeated.',
     )
     create_parser.add_argument(
         "-r",
@@ -110,6 +131,7 @@ def parse_args() -> argparse.Namespace:
 
     # update subcommand
     update_parser = subparsers.add_parser("update", help="Update an existing secret")
+    add_aws_options(update_parser)
     update_parser.add_argument("name", help="Name or ARN of the secret to update")
     update_parser.add_argument(
         "-D",
@@ -131,6 +153,7 @@ def parse_args() -> argparse.Namespace:
 
     # delete subcommand
     delete_parser = subparsers.add_parser("delete", help="Delete a secret")
+    add_aws_options(delete_parser)
     delete_parser.add_argument("name", help="Name or ARN of the secret to delete")
     delete_parser.add_argument(
         "-R",
@@ -147,6 +170,7 @@ def parse_args() -> argparse.Namespace:
 
     # search subcommand
     search_parser = subparsers.add_parser("search", help="Search secrets by pattern")
+    add_aws_options(search_parser)
     search_parser.add_argument(
         "pattern",
         nargs="?",
@@ -155,14 +179,15 @@ def parse_args() -> argparse.Namespace:
     )
 
     # list subcommand (alias for search with no pattern)
-    subparsers.add_parser("list", help="List all secrets")
+    list_parser = subparsers.add_parser("list", help="List all secrets")
+    add_aws_options(list_parser)
 
     examples = """
 Examples:
   asm get my-secret                          Get secret value
   asm get my-secret --arn                    Get secret ARN only
   asm create my-secret -v password=1234      Create with key/value
-  asm create my-secret -v user=admin pass=x  Create with multiple values
+  asm create my-secret -v user=admin -v pass=x  Create with multiple values (repeatable)
   asm create my-secret -f ./config.json      Create from file
   asm update my-secret -v newkey=newval      Update secret
   asm update my-secret --force               Force update unchanged secret
@@ -240,6 +265,21 @@ def setup_client(args: argparse.Namespace):
         sys.exit(1)
 
 
+def flatten_option(values: list[list[str]] | None) -> list[str]:
+    """Flatten repeated nargs='*' option occurrences into one list."""
+    if not values:
+        return []
+    return [item for group in values for item in group]
+
+
+def secret_binary_bytes(response: dict) -> bytes:
+    """Return SecretBinary as bytes. boto3 has already base64-decoded it."""
+    binary_data = response["SecretBinary"]
+    if isinstance(binary_data, str):
+        binary_data = binary_data.encode("utf-8")
+    return binary_data
+
+
 def get_secret_value(client, secret_name: str) -> str | None:
     """Get the raw secret value as a string."""
     try:
@@ -247,7 +287,7 @@ def get_secret_value(client, secret_name: str) -> str | None:
         if "SecretString" in response:
             return response["SecretString"]
         elif "SecretBinary" in response:
-            binary_data = base64.b64decode(response["SecretBinary"])
+            binary_data = secret_binary_bytes(response)
             try:
                 return binary_data.decode("utf-8")
             except UnicodeDecodeError:
@@ -279,7 +319,7 @@ def build_secret_content(args: argparse.Namespace) -> dict | str:
         sys.exit(1)
 
     if args.value:
-        for val in args.value:
+        for val in flatten_option(args.value):
             try:
                 key, value = val.split("=", 1)
                 secret_content[key] = value
@@ -291,13 +331,13 @@ def build_secret_content(args: argparse.Namespace) -> dict | str:
                 sys.exit(1)
 
     if args.file:
-        for file_path in args.file:
+        for file_path in flatten_option(args.file):
             key = os.path.basename(file_path)
             value = get_file_contents(file_path)
             secret_content[key] = value
 
     if args.binary:
-        for bin_str in args.binary:
+        for bin_str in flatten_option(args.binary):
             try:
                 key, value = bin_str.split("=", 1)
                 secret_content[key] = base64.b64encode(value.encode()).decode()
@@ -342,7 +382,7 @@ def handle_get(client, args: argparse.Namespace) -> None:
                 except json.JSONDecodeError:
                     print(secret_string)
             elif "SecretBinary" in response:
-                binary_data = base64.b64decode(response["SecretBinary"])
+                binary_data = secret_binary_bytes(response)
                 try:
                     print(binary_data.decode("utf-8"))
                 except UnicodeDecodeError:
@@ -389,7 +429,7 @@ def handle_create(client, args: argparse.Namespace) -> None:
 
     if args.tags:
         tags = []
-        for tag in args.tags:
+        for tag in flatten_option(args.tags):
             try:
                 key, value = tag.split("=", 1)
                 tags.append({"Key": key, "Value": value})

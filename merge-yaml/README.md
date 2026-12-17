@@ -39,9 +39,8 @@ merge-yaml defaults.yaml overrides.yaml --comment "overridden"
 
 - Performs a recursive deep merge: nested dictionaries are merged, not replaced
 - `FILE2` values take precedence over `FILE1` values
-- When `--comment` is specified, uses `yq` to diff and annotate changed lines
+- If you set `--comment`, merge-yaml marks each key whose value differs from `FILE1`. Single-line values get the comment at the end of the line. Multi-line values, lists and new mappings get it on the line above.
 
 ## Requirements
 
 - `PyYAML` Python package (installed on first run by `pipx run`)
-- `yq` (when using `--comment`)
